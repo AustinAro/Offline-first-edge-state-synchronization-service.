@@ -4,6 +4,7 @@ Provides HTTP communication with configurable network simulation
 (offline toggling, latency, packet drop rate, and timeouts).
 """
 
+import random
 import time
 import httpx
 import os
@@ -29,14 +30,25 @@ class TransportClient:
         is_online: bool = True,
         simulated_latency_sec: float = 0.0,
         drop_probability: float = 0.0,
-        api_token: Optional[str] = None
+        api_token: Optional[str] = None,
+        simulated_jitter_sec: float = 0.0,
+        random_seed: Optional[int] = None,
     ):
+        if simulated_latency_sec < 0:
+            raise ValueError("simulated_latency_sec cannot be negative")
+        if simulated_jitter_sec < 0:
+            raise ValueError("simulated_jitter_sec cannot be negative")
+        if not 0.0 <= drop_probability <= 1.0:
+            raise ValueError("drop_probability must be between 0 and 1")
+
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.is_online = is_online
         self.simulated_latency_sec = simulated_latency_sec
+        self.simulated_jitter_sec = simulated_jitter_sec
         self.drop_probability = drop_probability
         self.api_token = api_token if api_token is not None else os.environ.get("SYNC_API_TOKEN")
+        self._random = random.Random(random_seed)
 
     def set_online(self, online: bool) -> None:
         """Toggle edge connectivity status."""
@@ -57,13 +69,17 @@ class TransportClient:
         if not self.is_online:
             raise NetworkDroppedException("Transport layer is in OFFLINE mode (Link Down).")
 
-        if self.drop_probability > 0.0:
-            import random
-            if random.random() < self.drop_probability:
-                raise NetworkDroppedException("Simulated packet drop / transmission timeout.")
+        if self._random.random() < self.drop_probability:
+            raise NetworkDroppedException("Simulated packet drop / transmission timeout.")
 
-        if self.simulated_latency_sec > 0:
-            time.sleep(self.simulated_latency_sec)
+        delay = self.simulated_latency_sec
+        if self.simulated_jitter_sec:
+            delay += self._random.uniform(
+                -self.simulated_jitter_sec,
+                self.simulated_jitter_sec,
+            )
+        if delay > 0:
+            time.sleep(delay)
 
     def check_health(self) -> bool:
         """Probe if central server is reachable."""

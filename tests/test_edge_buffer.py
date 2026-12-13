@@ -3,11 +3,63 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 from core.models import PatchDelta, PatchOperation
 from edge.buffer import EdgeBuffer
 from edge.worker import SyncWorker
 from core.models import SyncResponse
 from core.diff_engine import DiffEngine
+from transport.client import NetworkDroppedException, TransportClient
+
+
+class TestTransportFaultSimulation(unittest.TestCase):
+
+    @staticmethod
+    def outcomes(seed):
+        client = TransportClient(drop_probability=0.5, random_seed=seed)
+        outcomes = []
+        for _ in range(12):
+            try:
+                client._simulate_network_conditions()
+                outcomes.append(False)
+            except NetworkDroppedException:
+                outcomes.append(True)
+        return outcomes
+
+    def test_seed_reproduces_packet_drop_sequence(self):
+        self.assertEqual(self.outcomes(17), self.outcomes(17))
+
+    def test_seed_reproduces_bounded_jitter(self):
+        client = TransportClient(
+            simulated_latency_sec=0.5,
+            simulated_jitter_sec=0.25,
+            random_seed=17,
+        )
+        with patch("transport.client.time.sleep") as sleep:
+            for _ in range(5):
+                client._simulate_network_conditions()
+
+        delays = [call.args[0] for call in sleep.call_args_list]
+        self.assertEqual(len(delays), 5)
+        self.assertTrue(all(0.25 <= delay <= 0.75 for delay in delays))
+
+    def test_default_transport_has_no_simulated_delay_or_loss(self):
+        with patch("transport.client.time.sleep") as sleep:
+            TransportClient()._simulate_network_conditions()
+        sleep.assert_not_called()
+
+    def test_invalid_fault_parameters_are_rejected(self):
+        for probability in (-0.1, 1.1):
+            with self.subTest(probability=probability):
+                with self.assertRaises(ValueError):
+                    TransportClient(drop_probability=probability)
+
+        for timing in (-0.1,):
+            with self.subTest(timing=timing):
+                with self.assertRaises(ValueError):
+                    TransportClient(simulated_latency_sec=timing)
+                with self.assertRaises(ValueError):
+                    TransportClient(simulated_jitter_sec=timing)
 
 
 class TestEdgeBuffer(unittest.TestCase):
