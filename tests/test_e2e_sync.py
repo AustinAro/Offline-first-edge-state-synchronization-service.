@@ -1,9 +1,26 @@
 """End-to-end integration tests for Agentic Edge State Synchronizer."""
 import os
+import sqlite3
 import unittest
 from starlette.testclient import TestClient
 from server.app import app, db
 from edge.simulator import EdgeDevice
+from core.models import SyncResponse
+from transport.client import NetworkDroppedException
+
+
+class CommitThenLoseResponseTransport:
+    def __init__(self, client):
+        self.client = client
+        self.calls = 0
+
+    def push_sync_payload(self, payload):
+        self.calls += 1
+        response = self.client.post("/api/sync", json=payload.model_dump(mode="json"))
+        response.raise_for_status()
+        if self.calls == 1:
+            raise NetworkDroppedException("Simulated response loss after server commit.")
+        return SyncResponse.model_validate(response.json())
 
 
 class TestE2ESync(unittest.TestCase):
@@ -13,12 +30,47 @@ class TestE2ESync(unittest.TestCase):
         self.client = TestClient(app)
 
     def tearDown(self):
-        for f in ["test_edge_clean.db", "test_edge_conflict.db"]:
+        for f in [
+            "test_edge_clean.db",
+            "test_edge_conflict.db",
+            "test_edge_recovery.db",
+        ]:
             if os.path.exists(f):
                 try:
                     os.remove(f)
                 except Exception:
                     pass
+
+    def test_worker_retries_lost_response_without_duplicate_commit(self):
+        entity_id = "test_lost_response"
+        initial_state = {"status": "STABLE"}
+        db.initialize_entity(entity_id, initial_state, initial_version=1)
+
+        device = EdgeDevice(node_id="tablet_recovery", db_path="test_edge_recovery.db")
+        device.buffer.clear_all()
+        device.load_initial_baseline(entity_id, 1, initial_state)
+        delta = device.apply_action(
+            entity_id=entity_id,
+            mutator=lambda state: state.update(status="WARNING"),
+            intent_summary="Escalated status",
+        )
+        transport = CommitThenLoseResponseTransport(self.client)
+        device.worker.transport = transport
+
+        self.assertEqual(device.worker.sync_step(), 0)
+        self.assertEqual(db.get_entity(entity_id)["version"], 2)
+        self.assertEqual(device.buffer.get_queue_stats()["FAILED"], 1)
+
+        with sqlite3.connect(device.buffer.db_path) as conn:
+            conn.execute(
+                "UPDATE offline_queue SET next_retry_at = NULL WHERE delta_id = ?",
+                (delta.delta_id,),
+            )
+
+        self.assertEqual(device.worker.sync_step(), 1)
+        self.assertEqual(transport.calls, 2)
+        self.assertEqual(db.get_entity(entity_id)["version"], 2)
+        self.assertEqual(device.buffer.get_queue_stats()["SYNCED"], 1)
 
     def test_clean_sync_flow(self):
         entity_id = "test_incident_clean"
