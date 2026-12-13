@@ -4,12 +4,68 @@ import hashlib
 import hmac
 import json
 import re
+import base64
+import binascii
+from dataclasses import dataclass
+from typing import Dict, Optional
 
 from core.models import PatchDelta
 
 SIGNATURE_VERSION = 1
 MIN_SIGNING_KEY_BYTES = 32
 _SIGNATURE_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+
+@dataclass(frozen=True)
+class NodeSigningKeys:
+    active_key_id: str
+    keys: Dict[str, bytes]
+
+
+def load_node_key_registry(raw: Optional[str] = None) -> Dict[str, NodeSigningKeys]:
+    """Parse node signing keys from protected JSON environment configuration."""
+    if raw is None:
+        import os
+        raw = os.environ.get("SYNC_NODE_KEYS", "")
+    if not raw.strip():
+        return {}
+
+    try:
+        config = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("SYNC_NODE_KEYS must contain valid JSON") from exc
+    if not isinstance(config, dict):
+        raise ValueError("SYNC_NODE_KEYS must be a JSON object")
+
+    registry = {}
+    for node_id, entry in config.items():
+        if not isinstance(node_id, str) or not node_id or not isinstance(entry, dict):
+            raise ValueError("Each node key entry must be an object with a node ID")
+        active_key_id = entry.get("active")
+        encoded_keys = entry.get("keys")
+        if not isinstance(active_key_id, str) or not active_key_id:
+            raise ValueError(f"Node '{node_id}' must specify an active key ID")
+        if not isinstance(encoded_keys, dict) or not encoded_keys:
+            raise ValueError(f"Node '{node_id}' must specify a non-empty keys object")
+
+        decoded_keys = {}
+        for key_id, encoded_key in encoded_keys.items():
+            if not isinstance(key_id, str) or not key_id:
+                raise ValueError(f"Node '{node_id}' contains an invalid key ID")
+            if not isinstance(encoded_key, str):
+                raise ValueError(f"Node '{node_id}' key values must be base64 strings")
+            try:
+                key = base64.b64decode(encoded_key, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError(
+                    f"Node '{node_id}' key '{key_id}' is not valid base64"
+                ) from exc
+            _validate_key(key)
+            decoded_keys[key_id] = key
+        if active_key_id not in decoded_keys:
+            raise ValueError(f"Node '{node_id}' active key ID is not configured")
+        registry[node_id] = NodeSigningKeys(active_key_id, decoded_keys)
+    return registry
 
 
 def canonical_delta_bytes(

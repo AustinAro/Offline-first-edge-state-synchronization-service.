@@ -9,6 +9,7 @@ from copy import deepcopy
 from typing import Any, Callable, Dict, Optional
 from core.diff_engine import DiffEngine
 from core.models import PatchDelta, utc_now_iso
+from core.signatures import load_node_key_registry
 from edge.buffer import EdgeBuffer
 from transport.client import TransportClient
 from edge.worker import SyncWorker
@@ -28,7 +29,12 @@ class EdgeDevice:
     ):
         self.node_id = node_id
         db_file = db_path or f"edge_buffer_{node_id}.db"
-        self.buffer = EdgeBuffer(db_path=db_file)
+        node_keys = load_node_key_registry().get(node_id)
+        self.buffer = EdgeBuffer(
+            db_path=db_file,
+            signing_key=node_keys.keys[node_keys.active_key_id] if node_keys else None,
+            signature_key_id=node_keys.active_key_id if node_keys else None,
+        )
         self.transport = TransportClient(base_url=server_url, api_token=api_token)
         self.worker = SyncWorker(
             node_id=self.node_id,
@@ -97,6 +103,7 @@ class EdgeDevice:
         )
 
         # Enqueue into local SQLite offline queue
+        delta = self.buffer.prepare_delta(delta)
         self.buffer.enqueue_delta(delta)
         return delta
 

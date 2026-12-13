@@ -10,6 +10,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from core.models import PatchDelta, QueueItemStatus, utc_now_iso
+from core.signatures import sign_delta, verify_delta_signature
 
 
 class EdgeBuffer:
@@ -18,8 +19,17 @@ class EdgeBuffer:
     and tracking entity baselines on an Edge device.
     """
 
-    def __init__(self, db_path: str = "edge_buffer.db"):
+    def __init__(
+        self,
+        db_path: str = "edge_buffer.db",
+        signing_key: Optional[bytes] = None,
+        signature_key_id: Optional[str] = None,
+    ):
+        if (signing_key is None) != (signature_key_id is None):
+            raise ValueError("Signing key and key ID must be provided together")
         self.db_path = db_path
+        self.signing_key = signing_key
+        self.signature_key_id = signature_key_id
         self._lock = threading.Lock()
         self._init_db()
 
@@ -79,6 +89,26 @@ class EdgeBuffer:
                 """)
                 conn.commit()
 
+    def prepare_delta(self, delta: PatchDelta) -> PatchDelta:
+        """Sign a new delta or validate its existing signature before storage."""
+        if self.signing_key is None or self.signature_key_id is None:
+            return delta
+        if delta.signature is None:
+            return sign_delta(
+                delta,
+                self.signing_key,
+                delta.origin_node_id,
+                self.signature_key_id,
+            )
+        if not verify_delta_signature(
+            delta,
+            self.signing_key,
+            delta.origin_node_id,
+            delta.delta_id,
+        ):
+            raise ValueError("Delta signature does not match configured edge key")
+        return delta
+
     # --- Baseline State Storage ---
 
     def set_baseline(self, entity_id: str, version: int, state: Dict[str, Any]) -> None:
@@ -114,6 +144,7 @@ class EdgeBuffer:
 
     def enqueue_delta(self, delta: PatchDelta) -> int:
         """Enqueue a newly calculated delta into the persistent SQLite buffer."""
+        delta = self.prepare_delta(delta)
         with self._lock:
             with self._get_connection() as conn:
                 cursor = conn.execute("""
@@ -210,6 +241,7 @@ class EdgeBuffer:
                     intent_summary=original.intent_summary,
                     priority=original.priority,
                 )
+                rebased = self.prepare_delta(rebased)
                 conn.execute(
                     """
                     UPDATE offline_queue

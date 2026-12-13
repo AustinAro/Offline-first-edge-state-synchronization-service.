@@ -9,6 +9,7 @@ from edge.buffer import EdgeBuffer
 from edge.worker import SyncWorker
 from core.models import SyncResponse
 from core.diff_engine import DiffEngine
+from core.signatures import verify_delta_signature
 from transport.client import NetworkDroppedException, TransportClient
 
 
@@ -160,6 +161,37 @@ class TestEdgeBuffer(unittest.TestCase):
         stats = self.buffer.get_queue_stats()
         self.assertEqual(stats["DEAD_LETTER"], 1)
         self.assertEqual(len(self.buffer.get_pending_items()), 0)
+
+    def test_signed_delta_survives_queue_storage_and_rebase(self):
+        key = b"buffer-signing-key-with-at-least-32-bytes"
+        signed_buffer = EdgeBuffer(
+            db_path=self.db_path,
+            signing_key=key,
+            signature_key_id="key-1",
+        )
+        delta = PatchDelta(
+            delta_id="signed-delta",
+            entity_id="signed-entity",
+            baseline_version=1,
+            state_snapshot={"status": "WARNING"},
+            origin_node_id="node-a",
+        )
+        queue_id = signed_buffer.enqueue_delta(delta)
+
+        stored = signed_buffer.get_pending_items()[0]["delta"]
+        self.assertTrue(
+            verify_delta_signature(stored, key, "node-a", "signed-delta")
+        )
+
+        rebased = signed_buffer.rebase_delta(
+            queue_id=queue_id,
+            baseline_version=2,
+            operations=[PatchOperation(op="replace", path="status", value="CRITICAL")],
+            state_snapshot={"status": "CRITICAL"},
+        )
+        self.assertTrue(
+            verify_delta_signature(rebased, key, "node-a", "signed-delta")
+        )
 
 
 class SequentialTransport:

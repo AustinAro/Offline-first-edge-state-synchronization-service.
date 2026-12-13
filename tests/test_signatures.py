@@ -1,7 +1,13 @@
+import base64
+import json
 import unittest
 
 from core.models import PatchDelta
-from core.signatures import sign_delta, verify_delta_signature
+from core.signatures import (
+    load_node_key_registry,
+    sign_delta,
+    verify_delta_signature,
+)
 
 
 class TestDeltaSignatures(unittest.TestCase):
@@ -58,6 +64,32 @@ class TestDeltaSignatures(unittest.TestCase):
             sign_delta(self.delta, b"short", "node-a", "key-1")
         with self.assertRaises(ValueError):
             sign_delta(self.delta, self.key, "node-b", "key-1")
+
+    def test_node_key_registry_supports_active_and_retained_keys(self):
+        old_key = base64.b64encode(b"o" * 32).decode("ascii")
+        active_key = base64.b64encode(b"a" * 32).decode("ascii")
+        registry = load_node_key_registry(json.dumps({
+            "node-a": {
+                "active": "key-2",
+                "keys": {"key-1": old_key, "key-2": active_key},
+            }
+        }))
+
+        self.assertEqual(registry["node-a"].active_key_id, "key-2")
+        self.assertEqual(registry["node-a"].keys["key-1"], b"o" * 32)
+        self.assertEqual(registry["node-a"].keys["key-2"], b"a" * 32)
+
+    def test_invalid_node_key_registry_is_rejected(self):
+        with self.assertRaises(ValueError):
+            load_node_key_registry("{")
+        with self.assertRaises(ValueError):
+            load_node_key_registry(json.dumps({
+                "node-a": {"active": "missing", "keys": {}}
+            }))
+        with self.assertRaises(ValueError):
+            load_node_key_registry(json.dumps({
+                "node-a": {"active": "key-1", "keys": {"key-1": "short"}}
+            }))
 
 
 if __name__ == "__main__":
