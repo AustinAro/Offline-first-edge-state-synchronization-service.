@@ -54,6 +54,22 @@ class PatchDelta(BaseModel):
     origin_node_id: str = Field(description="ID of the edge node that produced this delta")
     intent_summary: Optional[str] = Field(default=None, description="Semantic description of action e.g. 'Administered painkiller'")
     priority: int = Field(default=0, ge=0, le=100, description="Synchronization priority from 0 (lowest) to 100 (highest)")
+    signature_version: Optional[int] = Field(default=None, ge=1)
+    signature_key_id: Optional[str] = None
+    signature: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_signature_metadata(self):
+        signature_fields = (
+            self.signature_version,
+            self.signature_key_id,
+            self.signature,
+        )
+        if any(value is not None for value in signature_fields) and not all(
+            value is not None for value in signature_fields
+        ):
+            raise ValueError("Delta signature metadata must be provided together")
+        return self
 
 
 class SyncPayload(BaseModel):
