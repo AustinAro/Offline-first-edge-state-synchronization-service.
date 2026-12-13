@@ -1,0 +1,172 @@
+"""End-to-end integration tests for Agentic Edge State Synchronizer."""
+import os
+import unittest
+from starlette.testclient import TestClient
+from server.app import app, db
+from edge.simulator import EdgeDevice
+
+
+class TestE2ESync(unittest.TestCase):
+
+    def setUp(self):
+        db.clear_all()
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        for f in ["test_edge_clean.db", "test_edge_conflict.db"]:
+            if os.path.exists(f):
+                try:
+                    os.remove(f)
+                except Exception:
+                    pass
+
+    def test_clean_sync_flow(self):
+        entity_id = "test_incident_clean"
+        initial_state = {
+            "status": "STABLE",
+            "supplies": 50,
+            "inventory": {"supplies": 50}
+        }
+        db.initialize_entity(entity_id, initial_state, initial_version=1)
+
+        device = EdgeDevice(node_id="tablet_01", db_path="test_edge_clean.db")
+        device.buffer.clear_all()
+        device.load_initial_baseline(entity_id, 1, initial_state)
+
+        # Edge modifies state locally
+        device.apply_action(
+            entity_id=entity_id,
+            mutator=lambda s: s["inventory"].__setitem__("supplies", 45),
+            intent_summary="Used 5 units of supplies"
+        )
+
+        pending = device.buffer.get_pending_items()
+        self.assertEqual(len(pending), 1)
+
+        # Send payload to server
+        res = self.client.post("/api/sync", json={
+            "node_id": device.node_id,
+            "entity_id": entity_id,
+            "baseline_version": pending[0]["baseline_version"],
+            "delta": pending[0]["delta"].model_dump()
+        })
+
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["status"], "COMMITTED_DIRECT")
+        self.assertFalse(data["conflict_detected"])
+        self.assertEqual(data["new_version"], 2)
+        self.assertEqual(data["current_state"]["inventory"]["supplies"], 45)
+
+    def test_conflict_trigger_agent_resolution(self):
+        entity_id = "test_incident_conflict"
+        initial_state = {
+            "status": "STABLE",
+            "supplies": 100,
+            "triage": {"urgency": "STABLE", "patient_id": "P-99"},
+            "inventory": {"painkiller_50mg": 100}
+        }
+        db.initialize_entity(entity_id, initial_state, initial_version=1)
+
+        device = EdgeDevice(node_id="tablet_medic", db_path="test_edge_conflict.db")
+        device.buffer.clear_all()
+        device.load_initial_baseline(entity_id, 1, initial_state)
+
+        # Server is concurrently modified by HQ to v2 (HQ restocks painkiller +20)
+        server_v2_state = {
+            "status": "STABLE",
+            "supplies": 100,
+            "triage": {"urgency": "STABLE", "patient_id": "P-99"},
+            "inventory": {"painkiller_50mg": 120}
+        }
+        db.commit_state(
+            entity_id=entity_id,
+            expected_version=1,
+            new_state=server_v2_state,
+            trigger_node_id="hq_node",
+            was_conflict=False,
+            resolution_type="HQ_UPDATE"
+        )
+
+        # Edge goes offline and applies emergency critical triage & medication (-50mg)
+        delta = device.log_medical_treatment(
+            entity_id=entity_id,
+            patient_id="P-99",
+            medication="painkiller_50mg",
+            dosage_mg=50,
+            triage_level="CRITICAL",
+            doctor_or_medic="Medic_01"
+        )
+
+        pending = device.buffer.get_pending_items()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["baseline_version"], 1)
+
+        # Send payload to server -> Should trigger Antigravity Agent
+        res = self.client.post("/api/sync", json={
+            "node_id": device.node_id,
+            "entity_id": entity_id,
+            "baseline_version": pending[0]["baseline_version"],
+            "delta": pending[0]["delta"].model_dump()
+        })
+
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["status"], "MERGED_VIA_AGENT")
+        self.assertTrue(data["conflict_detected"])
+        self.assertEqual(data["new_version"], 3)
+        # Rule 2: Critical care urgency wins
+        self.assertEqual(data["current_state"]["triage"]["urgency"], "CRITICAL")
+        # Rule 1: Inventory arithmetic deduction from baseline (100 base + 20 HQ - 50 Medic = 70)
+        self.assertEqual(data["current_state"]["inventory"]["painkiller_50mg"], 70)
+
+    def test_duplicate_sync_request_is_idempotent(self):
+        entity_id = "test_idempotent"
+        db.initialize_entity(entity_id, {"status": "STABLE"}, initial_version=1)
+
+        payload = {
+            "sync_id": "fixed-sync-id",
+            "node_id": "node_1",
+            "entity_id": entity_id,
+            "baseline_version": 1,
+            "delta": {
+                "entity_id": entity_id,
+                "baseline_version": 1,
+                "operations": [],
+                "state_snapshot": {"status": "WARNING"},
+                "origin_node_id": "node_1"
+            }
+        }
+
+        first = self.client.post("/api/sync", json=payload)
+        second = self.client.post("/api/sync", json=payload)
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(first.json(), second.json())
+        self.assertEqual(db.get_entity(entity_id)["version"], 2)
+
+    def test_reused_sync_id_with_different_payload_is_rejected(self):
+        payload = {
+            "sync_id": "reused-sync-id",
+            "node_id": "node_1",
+            "entity_id": "test_reused",
+            "baseline_version": 1,
+            "delta": {
+                "entity_id": "test_reused",
+                "baseline_version": 1,
+                "operations": [],
+                "state_snapshot": {"status": "WARNING"},
+                "origin_node_id": "node_1",
+            },
+        }
+        first = self.client.post("/api/sync", json=payload)
+        payload["delta"]["state_snapshot"] = {"status": "CRITICAL"}
+        second = self.client.post("/api/sync", json=payload)
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 409)
+
+
+if __name__ == "__main__":
+    unittest.main()

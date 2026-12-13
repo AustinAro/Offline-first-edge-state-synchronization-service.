@@ -1,0 +1,270 @@
+"""
+SQLite Asynchronous Offline Buffer for Edge Nodes.
+Maintains persistent local queue for deltas while offline,
+as well as local entity baseline cache.
+"""
+
+import json
+import sqlite3
+import threading
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+from core.models import PatchDelta, QueueItemStatus, utc_now_iso
+
+
+class EdgeBuffer:
+    """
+    Thread-safe SQLite storage for buffering offline state changes
+    and tracking entity baselines on an Edge device.
+    """
+
+    def __init__(self, db_path: str = "edge_buffer.db"):
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self._init_db()
+
+    def _get_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS offline_queue (
+                        queue_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        delta_id TEXT UNIQUE NOT NULL,
+                        entity_id TEXT NOT NULL,
+                        baseline_version INTEGER NOT NULL,
+                        delta_json TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'PENDING',
+                        retry_count INTEGER NOT NULL DEFAULT 0,
+                            priority INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL,
+                        last_attempt_at TEXT,
+                        error_message TEXT,
+                        next_retry_at TEXT,
+                        max_retry_count INTEGER NOT NULL DEFAULT 5
+                    );
+                """)
+                queue_columns = {
+                    row["name"] for row in conn.execute("PRAGMA table_info(offline_queue)").fetchall()
+                }
+                if "priority" not in queue_columns:
+                    conn.execute(
+                            "ALTER TABLE offline_queue ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"
+                    )
+                for column, definition in {
+                    "next_retry_at": "TEXT",
+                    "max_retry_count": "INTEGER NOT NULL DEFAULT 5",
+                }.items():
+                    if column not in queue_columns:
+                        conn.execute(
+                            f"ALTER TABLE offline_queue ADD COLUMN {column} {definition}"
+                        )
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS entity_baseline (
+                        entity_id TEXT PRIMARY KEY,
+                        version INTEGER NOT NULL,
+                        state_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                """)
+                conn.execute("""
+                    UPDATE offline_queue
+                    SET status = 'FAILED',
+                            error_message = 'Recovered from interrupted in-flight transmission'
+                    WHERE status = 'IN_FLIGHT'
+                """)
+                conn.commit()
+
+    # --- Baseline State Storage ---
+
+    def set_baseline(self, entity_id: str, version: int, state: Dict[str, Any]) -> None:
+        """Cache the latest authoritative server baseline known to the edge node."""
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute("""
+                    INSERT INTO entity_baseline (entity_id, version, state_json, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(entity_id) DO UPDATE SET
+                        version=excluded.version,
+                        state_json=excluded.state_json,
+                        updated_at=excluded.updated_at
+                """, (entity_id, version, json.dumps(state), utc_now_iso()))
+                conn.commit()
+
+    def get_baseline(self, entity_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieve stored baseline state and version."""
+        with self._lock:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT version, state_json FROM entity_baseline WHERE entity_id = ?",
+                    (entity_id,)
+                ).fetchone()
+                if row:
+                    return {
+                        "version": row["version"],
+                        "state": json.loads(row["state_json"])
+                    }
+                return None
+
+    # --- Queue Management ---
+
+    def enqueue_delta(self, delta: PatchDelta) -> int:
+        """Enqueue a newly calculated delta into the persistent SQLite buffer."""
+        with self._lock:
+            with self._get_connection() as conn:
+                cursor = conn.execute("""
+                    INSERT INTO offline_queue (
+                        delta_id, entity_id, baseline_version, delta_json,
+                        status, retry_count, priority, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    delta.delta_id,
+                    delta.entity_id,
+                    delta.baseline_version,
+                    delta.model_dump_json(),
+                    QueueItemStatus.PENDING.value,
+                    0,
+                    delta.priority,
+                    delta.created_at
+                ))
+                conn.commit()
+                return cursor.lastrowid
+
+    def get_pending_items(self, limit: int = 10) -> List[Dict[str, Any]]:
+        """Fetch pending items ready for sync worker push."""
+        with self._lock:
+            with self._get_connection() as conn:
+                now = utc_now_iso()
+                rows = conn.execute("""
+                    SELECT queue_id, delta_id, entity_id, baseline_version, delta_json, retry_count
+                    FROM offline_queue
+                    WHERE status IN ('PENDING', 'FAILED')
+                      AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                    ORDER BY priority DESC, queue_id ASC
+                    LIMIT ?
+                """, (now, limit)).fetchall()
+
+                results = []
+                for row in rows:
+                    results.append({
+                        "queue_id": row["queue_id"],
+                        "delta_id": row["delta_id"],
+                        "entity_id": row["entity_id"],
+                        "baseline_version": row["baseline_version"],
+                        "delta": PatchDelta.model_validate_json(row["delta_json"]),
+                        "retry_count": row["retry_count"]
+                    })
+                return results
+
+    def mark_in_flight(self, queue_id: int) -> None:
+        """Mark item as currently being transmitted over transport."""
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute("""
+                    UPDATE offline_queue
+                    SET status = ?, last_attempt_at = ?
+                    WHERE queue_id = ?
+                """, (QueueItemStatus.IN_FLIGHT.value, utc_now_iso(), queue_id))
+                conn.commit()
+
+    def mark_synced(self, queue_id: int) -> None:
+        """Mark item as successfully synchronized and resolved by server."""
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute("""
+                    UPDATE offline_queue
+                    SET status = ?, last_attempt_at = ?
+                    WHERE queue_id = ?
+                """, (QueueItemStatus.SYNCED.value, utc_now_iso(), queue_id))
+                conn.commit()
+
+    def rebase_delta(
+        self,
+        queue_id: int,
+        baseline_version: int,
+        operations: List,
+        state_snapshot: Dict[str, Any],
+    ) -> PatchDelta:
+        """Replace a queued delta with operations rebased onto a newer server baseline."""
+        with self._lock:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT delta_json FROM offline_queue WHERE queue_id = ?",
+                    (queue_id,),
+                ).fetchone()
+                if not row:
+                    raise KeyError(f"Queue item {queue_id} not found")
+                original = PatchDelta.model_validate_json(row["delta_json"])
+                rebased = PatchDelta(
+                    delta_id=original.delta_id,
+                    entity_id=original.entity_id,
+                    baseline_version=baseline_version,
+                    operations=operations,
+                    state_snapshot=state_snapshot,
+                    created_at=original.created_at,
+                    origin_node_id=original.origin_node_id,
+                    intent_summary=original.intent_summary,
+                    priority=original.priority,
+                )
+                conn.execute(
+                    """
+                    UPDATE offline_queue
+                    SET baseline_version = ?, delta_json = ?
+                    WHERE queue_id = ?
+                    """,
+                    (baseline_version, rebased.model_dump_json(), queue_id),
+                )
+                conn.commit()
+                return rebased
+
+    def mark_failed(self, queue_id: int, error_message: str) -> None:
+        """Mark item as failed and increment retry counter."""
+        with self._lock:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT retry_count, max_retry_count FROM offline_queue WHERE queue_id = ?",
+                    (queue_id,),
+                ).fetchone()
+                retry_count = (row["retry_count"] if row else 0) + 1
+                max_retry_count = row["max_retry_count"] if row else 5
+                if retry_count >= max_retry_count:
+                    status = QueueItemStatus.DEAD_LETTER.value
+                    next_retry_at = None
+                else:
+                    status = QueueItemStatus.FAILED.value
+                    delay_seconds = min(300, 2 ** retry_count)
+                    next_retry_at = (
+                        datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
+                    ).isoformat()
+
+                conn.execute("""
+                    UPDATE offline_queue
+                    SET status = ?, retry_count = ?,
+                        last_attempt_at = ?, error_message = ?, next_retry_at = ?
+                    WHERE queue_id = ?
+                """, (status, retry_count, utc_now_iso(), error_message, next_retry_at, queue_id))
+                conn.commit()
+
+    def get_queue_stats(self) -> Dict[str, int]:
+        """Get summary count of items by status."""
+        with self._lock:
+            with self._get_connection() as conn:
+                rows = conn.execute("""
+                    SELECT status, COUNT(*) as cnt FROM offline_queue GROUP BY status
+                """).fetchall()
+                stats = {status.value: 0 for status in QueueItemStatus}
+                for row in rows:
+                    stats[row["status"]] = row["cnt"]
+                return stats
+
+    def clear_all(self) -> None:
+        """Purge buffer tables (useful for tests and resets)."""
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute("DELETE FROM offline_queue")
+                conn.execute("DELETE FROM entity_baseline")
+                conn.commit()

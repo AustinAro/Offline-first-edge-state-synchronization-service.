@@ -1,0 +1,19 @@
+services:
+  server:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      ENVIRONMENT: production
+      SYNC_API_TOKEN: ${SYNC_API_TOKEN:?Set SYNC_API_TOKEN before starting}
+      SYNC_ALLOWED_ORIGINS: ${SYNC_ALLOWED_ORIGINS:-http://127.0.0.1:8501,http://localhost:8501}
+    volumes:
+      - sync-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  sync-data:

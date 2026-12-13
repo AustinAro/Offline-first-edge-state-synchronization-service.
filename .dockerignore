@@ -1,0 +1,12 @@
+.git
+.github
+.agents
+.agent
+.gsd
+__pycache__
+*.pyc
+.venv
+venv
+*.db
+*.log
+.env

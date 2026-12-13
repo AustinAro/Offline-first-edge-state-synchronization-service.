@@ -1,0 +1,235 @@
+"""Unit tests for SQLite Edge Buffer Queue."""
+import os
+import shutil
+import tempfile
+import unittest
+from core.models import PatchDelta, PatchOperation
+from edge.buffer import EdgeBuffer
+from edge.worker import SyncWorker
+from core.models import SyncResponse
+from core.diff_engine import DiffEngine
+
+
+class TestEdgeBuffer(unittest.TestCase):
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.test_dir, "test_buffer.db")
+        self.buffer = EdgeBuffer(db_path=self.db_path)
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_buffer_enqueue_and_retrieve_pending(self):
+        delta = PatchDelta(
+            entity_id="incident_1",
+            baseline_version=1,
+            operations=[PatchOperation(op="replace", path="status", value="active")],
+            origin_node_id="test_node"
+        )
+
+        q_id = self.buffer.enqueue_delta(delta)
+        self.assertGreater(q_id, 0)
+
+        pending = self.buffer.get_pending_items()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["delta_id"], delta.delta_id)
+        self.assertEqual(pending[0]["baseline_version"], 1)
+
+    def test_buffer_status_lifecycle(self):
+        delta = PatchDelta(
+            entity_id="incident_2",
+            baseline_version=1,
+            operations=[],
+            origin_node_id="test_node"
+        )
+
+        q_id = self.buffer.enqueue_delta(delta)
+
+        # In flight
+        self.buffer.mark_in_flight(q_id)
+        self.assertEqual(len(self.buffer.get_pending_items()), 0)
+
+        # Failed (becomes pending again on next retry)
+        self.buffer.mark_failed(q_id, "Network timeout")
+        stats = self.buffer.get_queue_stats()
+        self.assertEqual(stats["FAILED"], 1)
+
+        # Synced
+        self.buffer.mark_synced(q_id)
+        self.assertEqual(len(self.buffer.get_pending_items()), 0)
+
+    def test_buffer_baseline_cache(self):
+        self.buffer.set_baseline("entity_a", 5, {"count": 42})
+        cached = self.buffer.get_baseline("entity_a")
+
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached["version"], 5)
+        self.assertEqual(cached["state"]["count"], 42)
+
+    def test_priority_queue_and_stale_inflight_recovery(self):
+        low = PatchDelta(
+            entity_id="low",
+            baseline_version=1,
+            operations=[],
+            origin_node_id="test_node",
+            priority=10
+        )
+        critical = PatchDelta(
+            entity_id="critical",
+            baseline_version=1,
+            operations=[],
+            origin_node_id="test_node",
+            priority=90
+        )
+        low_id = self.buffer.enqueue_delta(low)
+        critical_id = self.buffer.enqueue_delta(critical)
+
+        pending = self.buffer.get_pending_items(limit=2)
+        self.assertEqual(pending[0]["entity_id"], "critical")
+
+        self.buffer.mark_in_flight(critical_id)
+        recovered = EdgeBuffer(db_path=self.db_path)
+        recovered_items = recovered.get_pending_items(limit=2)
+        self.assertTrue(any(item["entity_id"] == "critical" for item in recovered_items))
+
+    def test_failed_item_moves_to_dead_letter_after_retry_limit(self):
+        delta = PatchDelta(
+            entity_id="dead-letter",
+            baseline_version=1,
+            operations=[],
+            origin_node_id="test_node",
+        )
+        queue_id = self.buffer.enqueue_delta(delta)
+
+        for attempt in range(5):
+            self.buffer.mark_failed(queue_id, f"timeout-{attempt}")
+
+        stats = self.buffer.get_queue_stats()
+        self.assertEqual(stats["DEAD_LETTER"], 1)
+        self.assertEqual(len(self.buffer.get_pending_items()), 0)
+
+
+class SequentialTransport:
+    def __init__(self):
+        self.payloads = []
+
+    def push_sync_payload(self, payload):
+        self.payloads.append(payload)
+        if len(self.payloads) == 1:
+            state = {"inventory": {"bandage": 90}}
+            return SyncResponse(
+                status="COMMITTED_DIRECT",
+                entity_id="incident",
+                new_version=2,
+                current_state=state,
+            )
+        state = DiffEngine.apply_patch(
+            {"inventory": {"bandage": 90}},
+            payload.delta.operations,
+        )
+        return SyncResponse(
+            status="COMMITTED_DIRECT",
+            entity_id="incident",
+            new_version=3,
+            current_state=state,
+        )
+
+
+class TestSequentialWorker(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.test_dir, "test_buffer.db")
+        self.buffer = EdgeBuffer(db_path=self.db_path)
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_worker_rebases_second_delta(self):
+        first = PatchDelta(
+            delta_id="first",
+            entity_id="incident",
+            baseline_version=1,
+            operations=[PatchOperation(op="increment", path="inventory.bandage", value=-10)],
+            state_snapshot={"inventory": {"bandage": 90}},
+            origin_node_id="node",
+        )
+        second = PatchDelta(
+            delta_id="second",
+            entity_id="incident",
+            baseline_version=1,
+            operations=[PatchOperation(op="increment", path="inventory.bandage", value=-15)],
+            state_snapshot={"inventory": {"bandage": 85}},
+            origin_node_id="node",
+        )
+        self.buffer.enqueue_delta(first)
+        self.buffer.enqueue_delta(second)
+
+        transport = SequentialTransport()
+        worker = SyncWorker(
+            node_id="node",
+            buffer=self.buffer,
+            transport=transport,
+        )
+        synced = worker.sync_step()
+
+        self.assertEqual(synced, 2)
+        self.assertEqual(len(transport.payloads), 2)
+        second_payload = transport.payloads[1]
+        self.assertEqual(second_payload.baseline_version, 2)
+        self.assertEqual(second_payload.delta.operations[0].value, -5)
+
+
+class CrossEntityTransport:
+    def push_sync_payload(self, payload):
+        state = {"entity": payload.entity_id}
+        return SyncResponse(
+            status="COMMITTED_DIRECT",
+            entity_id=payload.entity_id,
+            new_version=2,
+            current_state=state,
+        )
+
+
+class TestCrossEntityWorker(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.test_dir, "test_buffer.db")
+        self.buffer = EdgeBuffer(db_path=self.db_path)
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_cross_entity_deltas_are_not_rebased_together(self):
+        first = PatchDelta(
+            delta_id="a",
+            entity_id="entity-a",
+            baseline_version=1,
+            operations=[PatchOperation(op="replace", path="status", value="WARNING")],
+            state_snapshot={"status": "WARNING"},
+            origin_node_id="node",
+        )
+        second = PatchDelta(
+            delta_id="b",
+            entity_id="entity-b",
+            baseline_version=1,
+            operations=[PatchOperation(op="replace", path="status", value="CRITICAL")],
+            state_snapshot={"status": "CRITICAL"},
+            origin_node_id="node",
+        )
+        self.buffer.enqueue_delta(first)
+        self.buffer.enqueue_delta(second)
+
+        transport = CrossEntityTransport()
+        worker = SyncWorker(
+            node_id="node",
+            buffer=self.buffer,
+            transport=transport,
+        )
+        synced = worker.sync_step()
+
+        self.assertEqual(synced, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
