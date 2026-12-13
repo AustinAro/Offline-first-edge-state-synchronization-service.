@@ -82,8 +82,10 @@ python -m unittest discover -s tests -v
 
 - SQLite runs with WAL and full synchronization.
 - Entity state, audit records, and sync idempotency records are persisted transactionally.
+- Audit entries are linked by a per-entity SHA-256 chain and anchored to the entity's current audit head. `GlobalDatabase.verify_audit_chain()` detects modified, removed, or reordered entries.
 - Use `GlobalDatabase.backup_to(destination)` for consistent backups.
 - Restore requires stopping writers and replacing the database file with a verified backup.
+- The audit chain is tamper-evident, not tamper-proof: a database administrator able to rewrite both the history and its head can recompute it. Anchor audit-head checkpoints outside the database when that threat is in scope.
 
 ## Security
 
