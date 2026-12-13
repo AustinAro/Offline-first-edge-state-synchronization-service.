@@ -6,7 +6,7 @@ updated: 2026-12-13
 
 # Roadmap
 
-> **Current phase:** 5 - Resilience verification
+> **Current phase:** 6 - Mutation provenance and audit integrity
 > **Status:** planned
 
 ## Completed Baseline
@@ -16,7 +16,7 @@ The initial industry-readiness milestone is implemented and its test report reco
 ## Future Phases
 
 ### Phase 5: Resilience Verification
-**Status:** planned
+**Status:** complete
 **Objective:** Make network fault scenarios reproducible and demonstrate eventual delivery without duplicate state changes.
 **Plans:** `5.1-PLAN.md`, `5.2-PLAN.md`
 
@@ -56,7 +56,7 @@ These are retained as research directions from `improvements.txt`, not promises 
 | Phase | Status | Plans |
 |---|---|---|
 | 1-4 | complete | Initial industry-readiness milestone |
-| 5 | planned | 0/2 |
+| 5 | complete | 2/2 |
 | 6 | planned | 0/3 |
 | 7 | planned | 0/2 |
 | 8 | planned | 0/2 |
