@@ -127,7 +127,31 @@ class TestGlobalDatabase(unittest.TestCase):
 
         result = self.db.verify_audit_chain("incident")
         self.assertFalse(result["valid"])
-        self.assertIn("previous hash", result["failure"]["reason"])
+        self.assertIn("disconnected", result["failure"]["reason"])
+
+    def test_audit_chain_follows_hash_links_after_entity_reinitialization(self):
+        self.db.initialize_entity("incident", {"status": "STABLE"}, 1)
+        self.db.commit_state(
+            "incident",
+            expected_version=1,
+            new_state={"status": "WARNING"},
+            trigger_node_id="node-first",
+            was_conflict=False,
+            resolution_type="DIRECT",
+        )
+        self.db.initialize_entity("incident", {"status": "STABLE"}, 1)
+        self.db.commit_state(
+            "incident",
+            expected_version=1,
+            new_state={"status": "CRITICAL"},
+            trigger_node_id="node-second",
+            was_conflict=False,
+            resolution_type="DIRECT",
+        )
+
+        result = self.db.verify_audit_chain("incident")
+        self.assertTrue(result["valid"], result["failure"])
+        self.assertEqual(result["entries_checked"], 2)
 
     def test_legacy_audit_history_migrates_and_remains_stable(self):
         legacy_path = os.path.join(self.test_dir, "legacy.db")

@@ -150,7 +150,7 @@ class GlobalDatabase:
         rows = conn.execute(
             """
             SELECT * FROM audit_logs
-            ORDER BY entity_id, from_version, to_version, log_id
+            ORDER BY entity_id, created_at, log_id
             """
         ).fetchall()
         grouped: Dict[str, List[sqlite3.Row]] = {}
@@ -428,7 +428,7 @@ class GlobalDatabase:
                     rows = conn.execute(
                         """
                         SELECT * FROM audit_logs
-                        ORDER BY entity_id, from_version, to_version, log_id
+                        ORDER BY entity_id, created_at, log_id
                         """
                     ).fetchall()
                 else:
@@ -442,7 +442,7 @@ class GlobalDatabase:
                     rows = conn.execute(
                         """
                         SELECT * FROM audit_logs WHERE entity_id = ?
-                        ORDER BY from_version, to_version, log_id
+                        ORDER BY created_at, log_id
                         """,
                         (entity_id,),
                     ).fetchall()
@@ -478,8 +478,9 @@ class GlobalDatabase:
                             },
                         }
 
-                    previous_hash = AUDIT_CHAIN_GENESIS_HASH
-                    for audit_row in grouped.get(current_entity_id, []):
+                    audit_rows = grouped.get(current_entity_id, [])
+                    rows_by_previous_hash: Dict[str, sqlite3.Row] = {}
+                    for audit_row in audit_rows:
                         if audit_row["hash_version"] != AUDIT_CHAIN_HASH_VERSION:
                             return {
                                 "valid": False,
@@ -490,14 +491,32 @@ class GlobalDatabase:
                                     "reason": "Audit entry has an unsupported hash version.",
                                 },
                             }
-                        if audit_row["previous_hash"] != previous_hash:
+                        previous = audit_row["previous_hash"]
+                        if previous in rows_by_previous_hash:
                             return {
                                 "valid": False,
                                 "entries_checked": checked,
                                 "failure": {
                                     "entity_id": current_entity_id,
                                     "log_id": audit_row["log_id"],
-                                    "reason": "Audit entry previous hash does not match the chain.",
+                                    "reason": "Audit chain has multiple entries after the same previous hash.",
+                                },
+                            }
+
+                        rows_by_previous_hash[previous] = audit_row
+
+                    previous_hash = AUDIT_CHAIN_GENESIS_HASH
+                    visited_hashes = set()
+                    while previous_hash in rows_by_previous_hash:
+                        audit_row = rows_by_previous_hash[previous_hash]
+                        if audit_row["chain_hash"] in visited_hashes:
+                            return {
+                                "valid": False,
+                                "entries_checked": checked,
+                                "failure": {
+                                    "entity_id": current_entity_id,
+                                    "log_id": audit_row["log_id"],
+                                    "reason": "Audit chain contains a cycle.",
                                 },
                             }
                         expected_hash = self._audit_chain_hash(
@@ -514,8 +533,20 @@ class GlobalDatabase:
                                     "reason": "Audit entry content hash does not match.",
                                 },
                             }
+                        visited_hashes.add(audit_row["chain_hash"])
                         previous_hash = expected_hash
                         checked += 1
+
+                    if len(visited_hashes) != len(audit_rows):
+                        return {
+                            "valid": False,
+                            "entries_checked": checked,
+                            "failure": {
+                                "entity_id": current_entity_id,
+                                "log_id": None,
+                                "reason": "Audit chain contains disconnected entries.",
+                            },
+                        }
 
                     if head["audit_head_hash"] != previous_hash:
                         return {
