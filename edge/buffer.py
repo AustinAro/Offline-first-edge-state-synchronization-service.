@@ -236,6 +236,7 @@ class EdgeBuffer:
                     baseline_version=baseline_version,
                     operations=operations,
                     state_snapshot=state_snapshot,
+                    crdt_updates=original.crdt_updates,
                     created_at=original.created_at,
                     origin_node_id=original.origin_node_id,
                     intent_summary=original.intent_summary,

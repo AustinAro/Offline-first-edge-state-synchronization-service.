@@ -8,7 +8,7 @@ handling offline buffering and differential diffing.
 from copy import deepcopy
 from typing import Any, Callable, Dict, Optional
 from core.diff_engine import DiffEngine
-from core.models import PatchDelta, utc_now_iso
+from core.models import CrdtFieldUpdate, PatchDelta, utc_now_iso
 from core.signatures import load_node_key_registry
 from edge.buffer import EdgeBuffer
 from transport.client import TransportClient
@@ -74,7 +74,8 @@ class EdgeDevice:
         entity_id: str,
         mutator: Callable[[Dict[str, Any]], None],
         intent_summary: str = "",
-        priority: int = 0
+        priority: int = 0,
+        crdt_updates: Optional[Dict[str, CrdtFieldUpdate]] = None,
     ) -> PatchDelta:
         """
         Executes a local action, computes differential delta against baseline,
@@ -99,7 +100,8 @@ class EdgeDevice:
             current_state=working_state,
             origin_node_id=self.node_id,
             intent_summary=intent_summary,
-            priority=priority
+            priority=priority,
+            crdt_updates=crdt_updates,
         )
 
         # Enqueue into local SQLite offline queue

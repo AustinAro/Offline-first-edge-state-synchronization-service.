@@ -4,7 +4,14 @@ import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
-from core.models import PatchDelta, PatchOperation
+from core.crdt import insert_replicated_list_element
+from core.models import (
+    CrdtDot,
+    CrdtFieldUpdate,
+    PatchDelta,
+    PatchOperation,
+    ReplicatedListState,
+)
 from edge.buffer import EdgeBuffer
 from edge.worker import SyncWorker
 from core.models import SyncResponse
@@ -169,12 +176,24 @@ class TestEdgeBuffer(unittest.TestCase):
             signing_key=key,
             signature_key_id="key-1",
         )
+        crdt_state = insert_replicated_list_element(
+            ReplicatedListState(),
+            CrdtDot(replica_id="node-a", counter=1),
+            "entry",
+        )
         delta = PatchDelta(
             delta_id="signed-delta",
             entity_id="signed-entity",
             baseline_version=1,
             state_snapshot={"status": "WARNING"},
             origin_node_id="node-a",
+            crdt_updates={
+                "logs": CrdtFieldUpdate(
+                    policy_version=1,
+                    kind="ordered_list",
+                    state=crdt_state,
+                )
+            },
         )
         queue_id = signed_buffer.enqueue_delta(delta)
 
@@ -191,6 +210,10 @@ class TestEdgeBuffer(unittest.TestCase):
         )
         self.assertTrue(
             verify_delta_signature(rebased, key, "node-a", "signed-delta")
+        )
+        self.assertEqual(
+            rebased.crdt_updates["logs"].state,
+            crdt_state,
         )
 
 

@@ -2,7 +2,8 @@ import base64
 import json
 import unittest
 
-from core.models import PatchDelta
+from core.crdt import insert_replicated_list_element
+from core.models import CrdtDot, CrdtFieldUpdate, PatchDelta, ReplicatedListState
 from core.signatures import (
     load_node_key_registry,
     sign_delta,
@@ -36,6 +37,40 @@ class TestDeltaSignatures(unittest.TestCase):
         signed = sign_delta(self.delta, self.key, "node-a", "key-1")
         changed = signed.model_copy(
             update={"state_snapshot": {"status": "CRITICAL"}}
+        )
+
+        self.assertFalse(
+            verify_delta_signature(changed, self.key, "node-a", "delta-1")
+        )
+
+    def test_crdt_updates_are_covered_by_delta_signature(self):
+        state = insert_replicated_list_element(
+            ReplicatedListState(),
+            CrdtDot(replica_id="node-a", counter=1),
+            "entry",
+        )
+        delta = self.delta.model_copy(
+            update={
+                "crdt_updates": {
+                    "logs": CrdtFieldUpdate(
+                        policy_version=1,
+                        kind="ordered_list",
+                        state=state,
+                    )
+                }
+            }
+        )
+        signed = sign_delta(delta, self.key, "node-a", "key-1")
+        changed = signed.model_copy(
+            update={
+                "crdt_updates": {
+                    "logs": CrdtFieldUpdate(
+                        policy_version=1,
+                        kind="ordered_list",
+                        state=ReplicatedListState(),
+                    )
+                }
+            }
         )
 
         self.assertFalse(

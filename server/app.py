@@ -12,10 +12,15 @@ from typing import Any, Dict, Optional
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from core.diff_engine import DiffEngine
-from core.models import SyncPayload, SyncResponse
+from core.models import CrdtFieldUpdate, CrdtPolicyUpdate, SyncPayload, SyncResponse
 from server.database import GlobalDatabase
 from server.conflict_detector import ConflictDetector
 from server.agent_reconciler import resolve_conflict_with_agent
+from server.crdt_sync import (
+    get_json_path,
+    merge_configured_crdt_fields,
+    seed_crdt_field,
+)
 from server.auth import (
     is_production,
     require_mutation_auth,
@@ -110,8 +115,73 @@ async def init_entity_state(entity_id: str, payload: Dict[str, Any]):
     """Initialize or seed an entity state."""
     state = payload.get("state", payload)
     version = payload.get("version", 1)
-    record = db.initialize_entity(entity_id, state, version)
+    try:
+        record = db.initialize_entity(entity_id, state, version)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return record
+
+
+@app.get(
+    "/api/crdt-policy/{entity_id}",
+    dependencies=[Depends(require_mutation_auth)],
+)
+async def get_crdt_policy(entity_id: str):
+    """Retrieve an entity's CRDT field policy and persisted metadata."""
+    if db.get_entity(entity_id) is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Entity '{entity_id}' not found.",
+        )
+    return db.get_crdt_configuration(entity_id)
+
+
+@app.put(
+    "/api/crdt-policy/{entity_id}",
+    dependencies=[Depends(require_mutation_auth)],
+)
+async def configure_crdt_policy(entity_id: str, request: CrdtPolicyUpdate):
+    """Add immutable, explicitly opted-in CRDT field policies."""
+    async with sync_processing_lock:
+        entity = db.get_entity(entity_id)
+        if entity is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Entity '{entity_id}' not found.",
+            )
+
+        current = db.get_crdt_configuration(entity_id)
+        requested_fields = request.fields
+        if any(
+            requested_fields.get(path) != kind
+            for path, kind in current["fields"].items()
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Existing CRDT field policies cannot be removed or changed.",
+            )
+
+        new_paths = set(requested_fields) - set(current["fields"])
+        next_version = current["policy_version"] + 1 if new_paths else current["policy_version"]
+        initial_states: Dict[str, CrdtFieldUpdate] = {}
+        try:
+            for path in new_paths:
+                initial_states[path] = seed_crdt_field(
+                    requested_fields[path],
+                    get_json_path(entity["state"], path),
+                    next_version,
+                )
+            return db.configure_crdt_policy(
+                entity_id=entity_id,
+                fields=requested_fields,
+                initial_states=initial_states,
+                expected_policy_version=current["policy_version"],
+                expected_entity_version=entity["version"],
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.get("/api/audit-logs", dependencies=[Depends(require_mutation_auth)])
@@ -139,17 +209,20 @@ async def reset_database():
 )
 async def sync_data(payload: SyncPayload):
     verify_sync_payload_signature(payload)
-    canonical_payload = json.dumps(
-        payload.model_dump(
-            mode="json",
-            exclude={
-                "timestamp": True,
-                "delta": {
-                    "delta_id": True,
-                    "created_at": True,
-                },
+    canonical_payload_data = payload.model_dump(
+        mode="json",
+        exclude={
+            "timestamp": True,
+            "delta": {
+                "delta_id": True,
+                "created_at": True,
             },
-        ),
+        },
+    )
+    if payload.delta.crdt_updates is None:
+        canonical_payload_data["delta"].pop("crdt_updates", None)
+    canonical_payload = json.dumps(
+        canonical_payload_data,
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -183,6 +256,7 @@ async def _sync_data(payload: SyncPayload):
 
     entity_id = payload.entity_id
     current_record = db.get_entity(entity_id)
+    crdt_configuration = db.get_crdt_configuration(entity_id)
 
     # 1. Detect Conflict
     conflict_report = ConflictDetector.evaluate(payload=payload, server_record=current_record)
@@ -190,17 +264,10 @@ async def _sync_data(payload: SyncPayload):
     if not conflict_report.conflict_detected:
         # Case A: Clean update (no conflict)
         if current_record is None:
-            # First initialization
             new_state = payload.delta.state_snapshot
-            server_committed = commit_state_safely(
-                entity_id=entity_id,
-                expected_version=None,
-                new_state=new_state,
-                trigger_node_id=payload.node_id,
-                was_conflict=False,
-                resolution_type="DIRECT_INIT",
-                notes=payload.delta.intent_summary or "Initial state seed"
-            )
+            expected_version = None
+            resolution_type = "DIRECT_INIT"
+            default_notes = "Initial state seed"
         else:
             # Apply delta patch operations to current server state
             new_state = DiffEngine.apply_patch(
@@ -210,16 +277,40 @@ async def _sync_data(payload: SyncPayload):
             # If operations array was empty, fallback to snapshot
             if not payload.delta.operations and payload.delta.state_snapshot:
                 new_state = payload.delta.state_snapshot
+            expected_version = current_record["version"]
+            resolution_type = "DIRECT_COMMIT"
+            default_notes = "Clean patch application"
 
-            server_committed = commit_state_safely(
-                entity_id=entity_id,
-                expected_version=current_record["version"],
-                new_state=new_state,
-                trigger_node_id=payload.node_id,
-                was_conflict=False,
-                resolution_type="DIRECT_COMMIT",
-                notes=payload.delta.intent_summary or "Clean patch application"
+        try:
+            new_state, crdt_updates = merge_configured_crdt_fields(
+                state=new_state,
+                policy_fields=crdt_configuration["fields"],
+                stored_states=crdt_configuration["states"],
+                incoming_updates=payload.delta.crdt_updates,
+                operations=payload.delta.operations,
+                node_id=payload.node_id,
+                policy_version=crdt_configuration["policy_version"],
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        if current_record is None and crdt_updates:
+            raise HTTPException(
+                status_code=409,
+                detail="CRDT fields must be configured after entity initialization.",
+            )
+
+        server_committed = commit_state_safely(
+            entity_id=entity_id,
+            expected_version=expected_version,
+            new_state=new_state,
+            trigger_node_id=payload.node_id,
+            was_conflict=False,
+            resolution_type=resolution_type,
+            notes=payload.delta.intent_summary or default_notes,
+            crdt_updates=crdt_updates,
+            expected_crdt_policy_version=crdt_configuration["policy_version"],
+        )
 
         response = SyncResponse(
             status="COMMITTED_DIRECT",
@@ -252,6 +343,22 @@ async def _sync_data(payload: SyncPayload):
 
         resolved_state = reconciliation_result.merged_state
 
+        try:
+            resolved_state, crdt_updates = merge_configured_crdt_fields(
+                state=resolved_state,
+                policy_fields=crdt_configuration["fields"],
+                stored_states=crdt_configuration["states"],
+                incoming_updates=payload.delta.crdt_updates,
+                operations=payload.delta.operations,
+                node_id=payload.node_id,
+                policy_version=crdt_configuration["policy_version"],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        reconciliation_result = reconciliation_result.model_copy(
+            update={"merged_state": resolved_state}
+        )
+
         # Commit resolved state to global database
         server_committed = commit_state_safely(
             entity_id=entity_id,
@@ -260,7 +367,9 @@ async def _sync_data(payload: SyncPayload):
             trigger_node_id=payload.node_id,
             was_conflict=True,
             resolution_type=reconciliation_result.resolved_by,
-            notes=reconciliation_result.resolution_notes
+            notes=reconciliation_result.resolution_notes,
+            crdt_updates=crdt_updates,
+            expected_crdt_policy_version=crdt_configuration["policy_version"],
         )
 
         response = SyncResponse(

@@ -6,7 +6,7 @@ conflict detection records, and agentic reconciliation results.
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic import model_validator
 import uuid
@@ -99,6 +99,48 @@ class MultiValueRegisterState(BaseModel):
         return self
 
 
+class CrdtFieldUpdate(BaseModel):
+    """Versioned, typed CRDT state update attached to a signed delta."""
+
+    policy_version: int = Field(gt=0)
+    kind: Literal["ordered_list", "multi_value_register"]
+    state: Union[ReplicatedListState, MultiValueRegisterState]
+
+    @model_validator(mode="after")
+    def validate_state_kind(self):
+        if self.kind == "ordered_list" and not isinstance(
+            self.state,
+            ReplicatedListState,
+        ):
+            raise ValueError("ordered_list updates require ReplicatedListState")
+        if self.kind == "multi_value_register" and not isinstance(
+            self.state,
+            MultiValueRegisterState,
+        ):
+            raise ValueError(
+                "multi_value_register updates require MultiValueRegisterState"
+            )
+        return self
+
+
+class CrdtPolicyUpdate(BaseModel):
+    """Per-entity field opt-in policy managed by an authenticated API."""
+
+    fields: Dict[str, Literal["ordered_list", "multi_value_register"]]
+
+    @model_validator(mode="after")
+    def validate_field_paths(self):
+        paths = sorted(self.fields)
+        for path in self.fields:
+            parts = path.split(".")
+            if not path or any(not part for part in parts):
+                raise ValueError("CRDT field paths must be non-empty dot paths")
+        for index, path in enumerate(paths):
+            if any(other.startswith(path + ".") for other in paths[index + 1:]):
+                raise ValueError("CRDT field paths must not overlap")
+        return self
+
+
 class QueueItemStatus(str, Enum):
     PENDING = "PENDING"
     IN_FLIGHT = "IN_FLIGHT"
@@ -132,6 +174,7 @@ class PatchDelta(BaseModel):
     baseline_version: int = Field(description="Version of state on which this delta was generated")
     operations: List[PatchOperation] = Field(default_factory=list)
     state_snapshot: Dict[str, Any] = Field(default_factory=dict, description="Full state snapshot at edge")
+    crdt_updates: Optional[Dict[str, CrdtFieldUpdate]] = None
     created_at: str = Field(default_factory=utc_now_iso)
     origin_node_id: str = Field(description="ID of the edge node that produced this delta")
     intent_summary: Optional[str] = Field(default=None, description="Semantic description of action e.g. 'Administered painkiller'")

@@ -5,8 +5,8 @@ and provides utilities to apply patches onto target states.
 """
 
 from copy import deepcopy
-from typing import Any, Dict, List, Tuple
-from core.models import PatchDelta, PatchOperation, utc_now_iso
+from typing import Any, Dict, List, Optional, Tuple
+from core.models import CrdtFieldUpdate, PatchDelta, PatchOperation, utc_now_iso
 
 
 class DiffEngine:
@@ -24,7 +24,8 @@ class DiffEngine:
         current_state: Dict[str, Any],
         origin_node_id: str,
         intent_summary: str = "",
-        priority: int = 0
+        priority: int = 0,
+        crdt_updates: Optional[Dict[str, CrdtFieldUpdate]] = None,
     ) -> PatchDelta:
         """
         Compare baseline_state and current_state and produce a PatchDelta.
@@ -39,7 +40,8 @@ class DiffEngine:
             created_at=utc_now_iso(),
             origin_node_id=origin_node_id,
             intent_summary=intent_summary,
-            priority=priority
+            priority=priority,
+            crdt_updates=crdt_updates,
         )
 
     @classmethod

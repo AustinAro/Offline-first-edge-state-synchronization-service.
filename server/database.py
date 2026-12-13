@@ -8,10 +8,17 @@ import hashlib
 import sqlite3
 import threading
 from typing import Any, Dict, List, Optional
-from core.models import AuditLogEntry, utc_now_iso
+from core.models import (
+    AuditLogEntry,
+    CrdtFieldUpdate,
+    MultiValueRegisterState,
+    ReplicatedListState,
+    utc_now_iso,
+)
 
 AUDIT_CHAIN_GENESIS_HASH = "0" * 64
 AUDIT_CHAIN_HASH_VERSION = 1
+CRDT_STATE_FORMAT_VERSION = 1
 
 
 class GlobalDatabase:
@@ -110,6 +117,24 @@ class GlobalDatabase:
                         sync_id TEXT PRIMARY KEY,
                         fingerprint TEXT NOT NULL,
                         created_at TEXT NOT NULL
+                    );
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS crdt_policies (
+                        entity_id TEXT PRIMARY KEY,
+                        policy_version INTEGER NOT NULL,
+                        fields_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS crdt_states (
+                        entity_id TEXT NOT NULL,
+                        field_path TEXT NOT NULL,
+                        crdt_kind TEXT NOT NULL,
+                        format_version INTEGER NOT NULL,
+                        state_json TEXT NOT NULL,
+                        PRIMARY KEY (entity_id, field_path)
                     );
                 """)
                 conn.execute(
@@ -281,10 +306,197 @@ class GlobalDatabase:
                     }
                 return None
 
+    def get_crdt_configuration(self, entity_id: str) -> Dict[str, Any]:
+        """Return the versioned field policy and persisted per-field CRDT state."""
+        with self._lock:
+            with self._get_connection() as conn:
+                return self._load_crdt_configuration(conn, entity_id)
+
+    def _load_crdt_configuration(
+        self,
+        conn: sqlite3.Connection,
+        entity_id: str,
+    ) -> Dict[str, Any]:
+        policy = conn.execute(
+            """
+            SELECT policy_version, fields_json
+            FROM crdt_policies WHERE entity_id = ?
+            """,
+            (entity_id,),
+        ).fetchone()
+        if policy is None:
+            return {
+                "entity_id": entity_id,
+                "policy_version": 0,
+                "fields": {},
+                "states": {},
+            }
+
+        policy_version = policy["policy_version"]
+        fields = json.loads(policy["fields_json"])
+        state_rows = conn.execute(
+            """
+            SELECT field_path, crdt_kind, format_version, state_json
+            FROM crdt_states WHERE entity_id = ? ORDER BY field_path
+            """,
+            (entity_id,),
+        ).fetchall()
+        states = {}
+        for row in state_rows:
+            if row["format_version"] != CRDT_STATE_FORMAT_VERSION:
+                raise ValueError(
+                    f"Unsupported CRDT metadata format for field '{row['field_path']}'"
+                )
+            state_data = json.loads(row["state_json"])
+            if row["crdt_kind"] == "ordered_list":
+                state = ReplicatedListState.model_validate(state_data)
+            elif row["crdt_kind"] == "multi_value_register":
+                state = MultiValueRegisterState.model_validate(state_data)
+            else:
+                raise ValueError(
+                    f"Unsupported CRDT type for field '{row['field_path']}'"
+                )
+            states[row["field_path"]] = CrdtFieldUpdate(
+                policy_version=policy_version,
+                kind=row["crdt_kind"],
+                state=state,
+            )
+
+        if set(states) != set(fields) or any(
+            states[path].kind != kind
+            for path, kind in fields.items()
+        ):
+            raise ValueError("Persisted CRDT states do not match the field policy")
+
+        return {
+            "entity_id": entity_id,
+            "policy_version": policy_version,
+            "fields": fields,
+            "states": states,
+        }
+
+    def configure_crdt_policy(
+        self,
+        entity_id: str,
+        fields: Dict[str, str],
+        initial_states: Dict[str, CrdtFieldUpdate],
+        expected_policy_version: int,
+        expected_entity_version: int,
+    ) -> Dict[str, Any]:
+        """Add immutable field policies and their initial states atomically."""
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                entity = conn.execute(
+                    "SELECT version FROM entities WHERE entity_id = ?",
+                    (entity_id,),
+                ).fetchone()
+                if entity is None:
+                    raise KeyError(f"Entity '{entity_id}' does not exist")
+                if entity["version"] != expected_entity_version:
+                    raise ValueError("Entity state changed; reload it and retry")
+
+                policy = conn.execute(
+                    """
+                    SELECT policy_version, fields_json
+                    FROM crdt_policies WHERE entity_id = ?
+                    """,
+                    (entity_id,),
+                ).fetchone()
+                current_version = policy["policy_version"] if policy else 0
+                current_fields = json.loads(policy["fields_json"]) if policy else {}
+                if current_version != expected_policy_version:
+                    raise ValueError("CRDT policy changed; reload it and retry")
+                if any(
+                    fields.get(path) != kind
+                    for path, kind in current_fields.items()
+                ):
+                    raise ValueError(
+                        "Existing CRDT field policies cannot be removed or changed"
+                    )
+
+                new_paths = set(fields) - set(current_fields)
+                if set(initial_states) != new_paths:
+                    raise ValueError(
+                        "Initial CRDT state must be supplied for each newly configured field"
+                    )
+                next_version = current_version + 1 if new_paths else current_version
+                for path in new_paths:
+                    update = initial_states[path]
+                    if (
+                        update.kind != fields[path]
+                        or update.policy_version != next_version
+                    ):
+                        raise ValueError(
+                            f"Initial CRDT state for '{path}' does not match the policy"
+                        )
+
+                if new_paths:
+                    conn.execute(
+                        """
+                        INSERT INTO crdt_policies (
+                            entity_id, policy_version, fields_json, updated_at
+                        ) VALUES (?, ?, ?, ?)
+                        ON CONFLICT(entity_id) DO UPDATE SET
+                            policy_version = excluded.policy_version,
+                            fields_json = excluded.fields_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            entity_id,
+                            next_version,
+                            json.dumps(fields, sort_keys=True),
+                            utc_now_iso(),
+                        ),
+                    )
+                    self._upsert_crdt_states(conn, entity_id, initial_states)
+
+                conn.commit()
+                return self._load_crdt_configuration(conn, entity_id)
+
+    @staticmethod
+    def _upsert_crdt_states(
+        conn: sqlite3.Connection,
+        entity_id: str,
+        states: Dict[str, CrdtFieldUpdate],
+    ) -> None:
+        for field_path, update in states.items():
+            conn.execute(
+                """
+                INSERT INTO crdt_states (
+                    entity_id, field_path, crdt_kind, format_version, state_json
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(entity_id, field_path) DO UPDATE SET
+                    crdt_kind = excluded.crdt_kind,
+                    format_version = excluded.format_version,
+                    state_json = excluded.state_json
+                """,
+                (
+                    entity_id,
+                    field_path,
+                    update.kind,
+                    CRDT_STATE_FORMAT_VERSION,
+                    json.dumps(
+                        update.state.model_dump(mode="json"),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ),
+                ),
+            )
+
     def initialize_entity(self, entity_id: str, initial_state: Dict[str, Any], initial_version: int = 1) -> Dict[str, Any]:
         """Initialize or overwrite an entity record."""
         with self._lock:
             with self._get_connection() as conn:
+                policy = conn.execute(
+                    "SELECT 1 FROM crdt_policies WHERE entity_id = ?",
+                    (entity_id,),
+                ).fetchone()
+                if policy:
+                    raise ValueError(
+                        "An entity with CRDT field policies cannot be reinitialized"
+                    )
                 now = utc_now_iso()
                 conn.execute("""
                     INSERT INTO entities (
@@ -321,7 +533,9 @@ class GlobalDatabase:
         trigger_node_id: str,
         was_conflict: bool,
         resolution_type: str,
-        notes: Optional[str] = None
+        notes: Optional[str] = None,
+        crdt_updates: Optional[Dict[str, CrdtFieldUpdate]] = None,
+        expected_crdt_policy_version: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Atomically increment version, persist new state, and record an audit log.
@@ -348,6 +562,38 @@ class GlobalDatabase:
                     raise ValueError(
                         f"Concurrency error: expected version {expected_version} but server is at {current_version}"
                     )
+
+                policy = None
+                if crdt_updates or expected_crdt_policy_version is not None:
+                    policy = conn.execute(
+                        """
+                        SELECT policy_version, fields_json
+                        FROM crdt_policies WHERE entity_id = ?
+                        """,
+                        (entity_id,),
+                    ).fetchone()
+                actual_policy_version = (
+                    policy["policy_version"] if policy else 0
+                )
+                if (
+                    expected_crdt_policy_version is not None
+                    and actual_policy_version != expected_crdt_policy_version
+                ):
+                    raise ValueError("CRDT policy changed; reload it and retry")
+
+                if crdt_updates:
+                    if policy is None:
+                        raise ValueError("CRDT updates require a configured field policy")
+                    policy_fields = json.loads(policy["fields_json"])
+                    for field_path, update in crdt_updates.items():
+                        if policy_fields.get(field_path) != update.kind:
+                            raise ValueError(
+                                f"CRDT update for '{field_path}' does not match its policy"
+                            )
+                        if update.policy_version != policy["policy_version"]:
+                            raise ValueError(
+                                "CRDT policy changed; reload it and retry"
+                            )
 
                 next_version = current_version + 1
                 now = utc_now_iso()
@@ -401,6 +647,8 @@ class GlobalDatabase:
                     SET audit_head_hash = ?, audit_head_version = ?
                     WHERE entity_id = ?
                 """, (chain_hash, AUDIT_CHAIN_HASH_VERSION, entity_id))
+                if crdt_updates:
+                    self._upsert_crdt_states(conn, entity_id, crdt_updates)
 
                 conn.commit()
 
@@ -588,4 +836,6 @@ class GlobalDatabase:
                 conn.execute("DELETE FROM audit_logs")
                 conn.execute("DELETE FROM sync_results")
                 conn.execute("DELETE FROM sync_fingerprints")
+                conn.execute("DELETE FROM crdt_states")
+                conn.execute("DELETE FROM crdt_policies")
                 conn.commit()

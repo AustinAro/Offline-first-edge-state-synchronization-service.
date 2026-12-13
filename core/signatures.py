@@ -88,6 +88,8 @@ def canonical_delta_bytes(
         mode="json",
         exclude={"signature_version", "signature_key_id", "signature"},
     )
+    if delta.crdt_updates is None:
+        unsigned_delta.pop("crdt_updates", None)
     envelope = {
         "signature_version": SIGNATURE_VERSION,
         "node_id": node_id,

@@ -60,6 +60,16 @@ class TestProductionAuth(unittest.TestCase):
         self.assertEqual(state_response.status_code, 401)
         self.assertEqual(audit_response.status_code, 401)
 
+    def test_crdt_policy_management_requires_auth_in_production(self):
+        get_response = self.client.get("/api/crdt-policy/auth_test")
+        put_response = self.client.put(
+            "/api/crdt-policy/auth_test",
+            json={"fields": {"logs": "ordered_list"}},
+        )
+
+        self.assertEqual(get_response.status_code, 401)
+        self.assertEqual(put_response.status_code, 401)
+
 
 if __name__ == "__main__":
     unittest.main()
