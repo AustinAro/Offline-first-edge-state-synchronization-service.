@@ -2,7 +2,7 @@
 
 ## Scope and compatibility
 
-This phase adds pure state representations and merge operations only. Existing JSON documents, patch generation, and server reconciliation do not gain CRDT metadata or semantics. A later integration must explicitly configure each CRDT field and define how the tagged state is stored and exchanged.
+The primitives are opt-in: existing JSON documents, patch generation, and server reconciliation do not gain CRDT semantics by default. Phase 7.2 stores per-entity policies and CRDT metadata in separate SQLite tables, exposes authenticated policy/metadata endpoints, and carries typed updates inside the signed delta. Existing databases gain empty tables and remain unchanged until an entity field is configured.
 
 CRDT values are JSON payloads wrapped in typed metadata. Replica IDs must be stable and unique within the replication group; counters must increase monotonically for each replica. Reusing an identifier for different content is invalid input.
 
@@ -32,6 +32,16 @@ A register state contains a version vector and zero or more live `(dot, value)` 
 
 Applications must decide how to present or resolve multiple live values. This primitive does not impose last-write-wins or domain-specific conflict policy.
 
+During sync, an MVR field materializes as its single JSON value when only one live value remains, or as an array when concurrent values remain. The field's policy identifies the array as a set of concurrent register values; applications must account for the configured field's shape.
+
+## Sync integration
+
+- Configure a field only after its entity exists. `PUT /api/crdt-policy/{entity_id}` is authenticated in production; `GET` returns the policy version and typed metadata needed by replicas.
+- Policies are additive and immutable: existing field types cannot be removed or changed. A policy version changes when new fields are added, and replicas must reload before sending updates under the new version.
+- A `PatchDelta` may carry `crdt_updates`, each binding the policy version, kind, and full state. The delta signature covers these updates. New dots in an update must belong to its sending node; the reserved `__server__` replica seeds existing entity values.
+- The server checks that configured fields use their corresponding CRDT metadata, merges them after ordinary conflict reconciliation, and writes resulting metadata with the entity state and audit entry in one transaction. A normal patch touching a configured field without its CRDT update is rejected.
+- Ordinary fields retain their existing merge behavior. Configured entities cannot be reset with the ordinary state initialization endpoint because that would invalidate their causal metadata.
+
 ## Convergence and metadata retention
 
 Both merge operations are state-based joins and must be commutative, associative, and idempotent for valid states. Reordered and duplicated state delivery therefore converges to the same result.
@@ -40,7 +50,7 @@ Deleted list elements, version-vector history, and other causal metadata cannot 
 
 ## Limitations
 
-- Replica identity provisioning, persistence of local counters, field policy, API/wire integration, and migration are outside this primitive-only phase.
+- Replica identity provisioning and persistence of local counters remain client responsibilities.
 - The list is an insertion-order CRDT, not a general sequence editor; moves and concurrent edits to the same element require application-level treatment.
 - Tombstones and register causal context grow until a safe stability/compaction protocol exists.
 - CRDT convergence does not enforce domain invariants such as inventory limits or mutually exclusive workflow transitions.

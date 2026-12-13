@@ -65,6 +65,25 @@ Example request:
 curl.exe -H "Authorization: Bearer $env:SYNC_API_TOKEN" http://127.0.0.1:8000/api/ready
 ```
 
+### Opt-in CRDT fields
+
+CRDT handling is disabled by default. Initialize an entity first, then configure its fields through the authenticated policy API:
+
+```powershell
+curl.exe -X PUT http://127.0.0.1:8000/api/crdt-policy/incident-1 `
+  -H "Authorization: Bearer $env:SYNC_API_TOKEN" `
+  -H "Content-Type: application/json" `
+  -d '{"fields":{"medical_logs":"ordered_list","triage.status":"multi_value_register"}}'
+```
+
+`ordered_list` fields must already contain a JSON array. `multi_value_register` fields may contain any JSON value. `GET /api/crdt-policy/{entity_id}` returns the policy version and typed metadata for edge clients. Add updates to `PatchDelta.crdt_updates`; `EdgeDevice.apply_action(..., crdt_updates=...)` accepts the same mapping. CRDT metadata is included in delta signatures when signing is enabled.
+
+Each update includes its `policy_version`, `kind`, and full CRDT state. Use stable per-node replica IDs and monotonically increasing counters; retain local CRDT state across offline actions and queue retries. A stale policy version is rejected, so reload the policy and submit a refreshed delta with a new sync ID. Ordinary JSON fields continue through the existing reconciliation path, and changing a configured field without its CRDT update is rejected.
+
+The policy is additive and immutable once a field is configured: field types cannot be changed or removed, and configured entities cannot be reinitialized through `POST /api/state`. CRDT states are stored separately from entity JSON; during sync, metadata updates commit atomically with entity state and audit writes. Existing databases receive empty CRDT tables and are unchanged until a field is explicitly configured. Policy registration is authenticated configuration, not an entity state transition in the audit log. An ordered list materializes as a JSON array. A multi-value register materializes as its sole value when one value remains, or as an array of concurrent values when there are multiple; clients must account for that shape on configured fields.
+
+List tombstones and register causal metadata are retained indefinitely. There is no safe time-based compaction because replicas may be offline without a fixed limit. Plan storage accordingly; a future compaction protocol must establish causal stability before pruning.
+
 ## Docker
 
 ```powershell
@@ -81,7 +100,7 @@ python -m unittest discover -s tests -v
 ## Data durability
 
 - SQLite runs with WAL and full synchronization.
-- Entity state, audit records, and sync idempotency records are persisted transactionally.
+- Entity state, CRDT metadata, audit records, and sync idempotency records are persisted transactionally.
 - Audit entries are linked by a per-entity SHA-256 chain and anchored to the entity's current audit head. `GlobalDatabase.verify_audit_chain()` detects modified, removed, or reordered entries.
 - Use `GlobalDatabase.backup_to(destination)` for consistent backups.
 - Restore requires stopping writers and replacing the database file with a verified backup.
@@ -100,5 +119,7 @@ python -m unittest discover -s tests -v
 - `GET /api/ready` - persistence readiness
 - `GET /api/state/{entity_id}` - authoritative state
 - `POST /api/state/{entity_id}` - initialize state
+- `GET /api/crdt-policy/{entity_id}` - field policy and CRDT metadata
+- `PUT /api/crdt-policy/{entity_id}` - add immutable field policies
 - `POST /api/sync` - submit an edge delta
 - `GET /api/audit-logs` - transition history
