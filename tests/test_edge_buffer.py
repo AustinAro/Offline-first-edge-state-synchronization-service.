@@ -282,6 +282,29 @@ class TestCrossEntityWorker(unittest.TestCase):
 
         self.assertEqual(synced, 2)
 
+    def test_interrupted_inflight_delta_syncs_after_buffer_restart(self):
+        delta = PatchDelta(
+            delta_id="recovered",
+            entity_id="recovered-entity",
+            baseline_version=1,
+            operations=[PatchOperation(op="replace", path="status", value="WARNING")],
+            state_snapshot={"status": "WARNING"},
+            origin_node_id="node",
+        )
+        queue_id = self.buffer.enqueue_delta(delta)
+        self.buffer.mark_in_flight(queue_id)
+
+        recovered_buffer = EdgeBuffer(db_path=self.db_path)
+        worker = SyncWorker(
+            node_id="node",
+            buffer=recovered_buffer,
+            transport=CrossEntityTransport(),
+        )
+
+        self.assertEqual(worker.sync_step(), 1)
+        self.assertEqual(recovered_buffer.get_queue_stats()["SYNCED"], 1)
+        self.assertEqual(recovered_buffer.get_pending_items(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
