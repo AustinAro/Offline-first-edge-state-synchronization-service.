@@ -6,8 +6,8 @@ updated: 2026-12-13
 
 # Roadmap
 
-> **Current phase:** 8 - Resource-aware sync and lifecycle
-> **Status:** planned
+> **Current phase:** Complete
+> **Status:** complete
 
 ## Completed Baseline
 
@@ -31,12 +31,12 @@ The initial industry-readiness milestone is implemented and its test report reco
 **Plans:** `7.1-PLAN.md`, `7.2-PLAN.md`
 
 ### Phase 8: Resource-Aware Sync and Lifecycle
-**Status:** planned
+**Status:** complete
 **Objective:** Make sync policy responsive to available connectivity and add safe, configurable retention and compaction.
 **Plans:** `8.1-PLAN.md`, `8.2-PLAN.md`
 
 ### Phase 9: Integrated Fault Verification
-**Status:** planned
+**Status:** complete
 **Objective:** Exercise reconnect, duplicate delivery, network faults, and convergence across the completed synchronization features.
 **Plans:** `9.1-PLAN.md`
 
@@ -59,5 +59,5 @@ These are retained as research directions from `improvements.txt`, not promises 
 | 5 | complete | 2/2 |
 | 6 | complete | 3/3 |
 | 7 | complete | 2/2 |
-| 8 | planned | 0/2 |
-| 9 | planned | 0/1 |
+| 8 | complete | 2/2 |
+| 9 | complete | 1/1 |
