@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import shutil
 import tempfile
 import unittest
@@ -68,6 +69,116 @@ class TestGlobalDatabase(unittest.TestCase):
             restored.get_entity("incident")["state"]["status"],
             "STABLE",
         )
+
+    def test_audit_chain_verifies_and_detects_modified_entry(self):
+        self.db.initialize_entity("incident", {"status": "STABLE"}, 1)
+        for version in (1, 2):
+            self.db.commit_state(
+                "incident",
+                expected_version=version,
+                new_state={"status": "WARNING"},
+                trigger_node_id=f"node-{version}",
+                was_conflict=False,
+                resolution_type="DIRECT",
+            )
+
+        self.assertTrue(self.db.verify_audit_chain()["valid"])
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE audit_logs SET notes = 'tampered' WHERE from_version = 1"
+            )
+
+        result = self.db.verify_audit_chain("incident")
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["failure"]["entity_id"], "incident")
+
+    def test_audit_chain_head_detects_deleted_final_entry(self):
+        self.db.initialize_entity("incident", {"status": "STABLE"}, 1)
+        self.db.commit_state(
+            "incident",
+            expected_version=1,
+            new_state={"status": "WARNING"},
+            trigger_node_id="node-1",
+            was_conflict=False,
+            resolution_type="DIRECT",
+        )
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("DELETE FROM audit_logs WHERE entity_id = 'incident'")
+
+        result = self.db.verify_audit_chain("incident")
+        self.assertFalse(result["valid"])
+        self.assertIn("head", result["failure"]["reason"])
+
+    def test_audit_chain_detects_deleted_middle_link(self):
+        self.db.initialize_entity("incident", {"status": "STABLE"}, 1)
+        for version in (1, 2):
+            self.db.commit_state(
+                "incident",
+                expected_version=version,
+                new_state={"status": "WARNING"},
+                trigger_node_id=f"node-{version}",
+                was_conflict=False,
+                resolution_type="DIRECT",
+            )
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "DELETE FROM audit_logs WHERE entity_id = 'incident' AND from_version = 1"
+            )
+
+        result = self.db.verify_audit_chain("incident")
+        self.assertFalse(result["valid"])
+        self.assertIn("previous hash", result["failure"]["reason"])
+
+    def test_legacy_audit_history_migrates_and_remains_stable(self):
+        legacy_path = os.path.join(self.test_dir, "legacy.db")
+        with sqlite3.connect(legacy_path) as conn:
+            conn.execute("""
+                CREATE TABLE entities (
+                    entity_id TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL,
+                    state_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE audit_logs (
+                    log_id TEXT PRIMARY KEY,
+                    entity_id TEXT NOT NULL,
+                    from_version INTEGER NOT NULL,
+                    to_version INTEGER NOT NULL,
+                    trigger_node_id TEXT NOT NULL,
+                    was_conflict BOOLEAN NOT NULL,
+                    resolution_type TEXT NOT NULL,
+                    notes TEXT,
+                    created_at TEXT NOT NULL
+                )
+            """)
+            conn.execute(
+                "INSERT INTO entities VALUES (?, ?, ?, ?, ?)",
+                ("legacy", 3, '{"status":"WARNING"}', "2026-01-01", "2026-01-03"),
+            )
+            conn.executemany(
+                """
+                INSERT INTO audit_logs (
+                    log_id, entity_id, from_version, to_version, trigger_node_id,
+                    was_conflict, resolution_type, notes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    ("log-1", "legacy", 1, 2, "node-a", 0, "DIRECT", None, "2026-01-02"),
+                    ("log-2", "legacy", 2, 3, "node-b", 0, "DIRECT", None, "2026-01-03"),
+                ],
+            )
+
+        migrated = GlobalDatabase(legacy_path)
+        first_result = migrated.verify_audit_chain("legacy")
+        migrated_again = GlobalDatabase(legacy_path)
+        second_result = migrated_again.verify_audit_chain("legacy")
+
+        self.assertTrue(first_result["valid"])
+        self.assertEqual(first_result, second_result)
+        self.assertEqual(first_result["entries_checked"], 2)
 
 
 if __name__ == "__main__":

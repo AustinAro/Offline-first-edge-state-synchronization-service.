@@ -4,10 +4,14 @@ Stores persistent master entity records, version numbers, and audit histories.
 """
 
 import json
+import hashlib
 import sqlite3
 import threading
 from typing import Any, Dict, List, Optional
 from core.models import AuditLogEntry, utc_now_iso
+
+AUDIT_CHAIN_GENESIS_HASH = "0" * 64
+AUDIT_CHAIN_HASH_VERSION = 1
 
 
 class GlobalDatabase:
@@ -32,16 +36,18 @@ class GlobalDatabase:
     def _init_db(self) -> None:
         with self._lock:
             with self._get_connection() as conn:
-                conn.execute("""
+                conn.execute(f"""
                     CREATE TABLE IF NOT EXISTS entities (
                         entity_id TEXT PRIMARY KEY,
                         version INTEGER NOT NULL DEFAULT 1,
                         state_json TEXT NOT NULL,
                         created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL
+                        updated_at TEXT NOT NULL,
+                        audit_head_hash TEXT NOT NULL DEFAULT '{AUDIT_CHAIN_GENESIS_HASH}',
+                        audit_head_version INTEGER NOT NULL DEFAULT 1
                     );
                 """)
-                conn.execute("""
+                conn.execute(f"""
                     CREATE TABLE IF NOT EXISTS audit_logs (
                         log_id TEXT PRIMARY KEY,
                         entity_id TEXT NOT NULL,
@@ -51,9 +57,47 @@ class GlobalDatabase:
                         was_conflict BOOLEAN NOT NULL,
                         resolution_type TEXT NOT NULL,
                         notes TEXT,
-                        created_at TEXT NOT NULL
+                        created_at TEXT NOT NULL,
+                        previous_hash TEXT NOT NULL DEFAULT '{AUDIT_CHAIN_GENESIS_HASH}',
+                        chain_hash TEXT NOT NULL DEFAULT '',
+                        hash_version INTEGER NOT NULL DEFAULT 1
                     );
                 """)
+                entity_columns = {
+                    row["name"] for row in conn.execute(
+                        "PRAGMA table_info(entities)"
+                    ).fetchall()
+                }
+                if "audit_head_hash" not in entity_columns:
+                    conn.execute(
+                        "ALTER TABLE entities ADD COLUMN audit_head_hash "
+                        f"TEXT NOT NULL DEFAULT '{AUDIT_CHAIN_GENESIS_HASH}'"
+                    )
+                if "audit_head_version" not in entity_columns:
+                    conn.execute(
+                        "ALTER TABLE entities ADD COLUMN audit_head_version "
+                        "INTEGER NOT NULL DEFAULT 0"
+                    )
+                audit_columns = {
+                    row["name"] for row in conn.execute(
+                        "PRAGMA table_info(audit_logs)"
+                    ).fetchall()
+                }
+                if "previous_hash" not in audit_columns:
+                    conn.execute(
+                        "ALTER TABLE audit_logs ADD COLUMN previous_hash "
+                        f"TEXT NOT NULL DEFAULT '{AUDIT_CHAIN_GENESIS_HASH}'"
+                    )
+                if "chain_hash" not in audit_columns:
+                    conn.execute(
+                        "ALTER TABLE audit_logs ADD COLUMN chain_hash "
+                        "TEXT NOT NULL DEFAULT ''"
+                    )
+                if "hash_version" not in audit_columns:
+                    conn.execute(
+                        "ALTER TABLE audit_logs ADD COLUMN hash_version "
+                        "INTEGER NOT NULL DEFAULT 0"
+                    )
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS sync_results (
                         sync_id TEXT PRIMARY KEY,
@@ -76,7 +120,94 @@ class GlobalDatabase:
                     "CREATE INDEX IF NOT EXISTS idx_sync_created "
                     "ON sync_results(created_at)"
                 )
+                self._migrate_audit_chain(conn)
                 conn.commit()
+
+    @staticmethod
+    def _audit_chain_hash(audit: Dict[str, Any], previous_hash: str) -> str:
+        canonical = json.dumps(
+            {
+                "hash_version": AUDIT_CHAIN_HASH_VERSION,
+                "previous_hash": previous_hash,
+                "log_id": audit["log_id"],
+                "entity_id": audit["entity_id"],
+                "from_version": audit["from_version"],
+                "to_version": audit["to_version"],
+                "trigger_node_id": audit["trigger_node_id"],
+                "was_conflict": bool(audit["was_conflict"]),
+                "resolution_type": audit["resolution_type"],
+                "notes": audit["notes"],
+                "created_at": audit["created_at"],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _migrate_audit_chain(self, conn: sqlite3.Connection) -> None:
+        rows = conn.execute(
+            """
+            SELECT * FROM audit_logs
+            ORDER BY entity_id, from_version, to_version, log_id
+            """
+        ).fetchall()
+        grouped: Dict[str, List[sqlite3.Row]] = {}
+        for row in rows:
+            grouped.setdefault(row["entity_id"], []).append(row)
+
+        for entity_id, audit_rows in grouped.items():
+            entity = conn.execute(
+                "SELECT audit_head_version FROM entities WHERE entity_id = ?",
+                (entity_id,),
+            ).fetchone()
+            has_legacy_rows = any(
+                row["hash_version"] != AUDIT_CHAIN_HASH_VERSION
+                or not row["chain_hash"]
+                for row in audit_rows
+            )
+            needs_entity_head = entity is not None and entity["audit_head_version"] == 0
+            if not has_legacy_rows and not needs_entity_head:
+                continue
+
+            previous_hash = AUDIT_CHAIN_GENESIS_HASH
+            for row in audit_rows:
+                audit_data = dict(row)
+                chain_hash = self._audit_chain_hash(audit_data, previous_hash)
+                conn.execute(
+                    """
+                    UPDATE audit_logs
+                    SET previous_hash = ?, chain_hash = ?, hash_version = ?
+                    WHERE log_id = ?
+                    """,
+                    (
+                        previous_hash,
+                        chain_hash,
+                        AUDIT_CHAIN_HASH_VERSION,
+                        row["log_id"],
+                    ),
+                )
+                previous_hash = chain_hash
+
+            if entity is not None and entity["audit_head_version"] == 0:
+                conn.execute(
+                    """
+                    UPDATE entities
+                    SET audit_head_hash = ?, audit_head_version = ?
+                    WHERE entity_id = ?
+                    """,
+                    (previous_hash, AUDIT_CHAIN_HASH_VERSION, entity_id),
+                )
+
+        conn.execute(
+            """
+            UPDATE entities
+            SET audit_head_hash = ?, audit_head_version = ?
+            WHERE audit_head_version = 0
+            """,
+            (AUDIT_CHAIN_GENESIS_HASH, AUDIT_CHAIN_HASH_VERSION),
+        )
 
     def backup_to(self, destination: str) -> None:
         """Create a consistent SQLite backup at destination."""
@@ -156,13 +287,23 @@ class GlobalDatabase:
             with self._get_connection() as conn:
                 now = utc_now_iso()
                 conn.execute("""
-                    INSERT INTO entities (entity_id, version, state_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO entities (
+                        entity_id, version, state_json, created_at, updated_at,
+                        audit_head_hash, audit_head_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(entity_id) DO UPDATE SET
                         version = excluded.version,
                         state_json = excluded.state_json,
                         updated_at = excluded.updated_at
-                """, (entity_id, initial_version, json.dumps(initial_state), now, now))
+                """, (
+                    entity_id,
+                    initial_version,
+                    json.dumps(initial_state),
+                    now,
+                    now,
+                    AUDIT_CHAIN_GENESIS_HASH,
+                    AUDIT_CHAIN_HASH_VERSION,
+                ))
                 conn.commit()
 
                 return {
@@ -188,11 +329,19 @@ class GlobalDatabase:
         with self._lock:
             with self._get_connection() as conn:
                 row = conn.execute(
-                    "SELECT version FROM entities WHERE entity_id = ?",
+                    """
+                    SELECT version, audit_head_hash, audit_head_version
+                    FROM entities WHERE entity_id = ?
+                    """,
                     (entity_id,)
                 ).fetchone()
 
                 current_version = row["version"] if row else 0
+                previous_hash = (
+                    row["audit_head_hash"]
+                    if row and row["audit_head_version"] == AUDIT_CHAIN_HASH_VERSION
+                    else AUDIT_CHAIN_GENESIS_HASH
+                )
 
                 # If expected_version is given and doesn't match, raise concurrency error
                 if expected_version is not None and expected_version != current_version:
@@ -222,22 +371,36 @@ class GlobalDatabase:
                     resolution_type=resolution_type,
                     notes=notes
                 )
-                conn.execute("""
+                audit_data = audit.model_dump(mode="json")
+                chain_hash = self._audit_chain_hash(audit_data, previous_hash)
+                conn.execute(
+                    """
                     INSERT INTO audit_logs (
                         log_id, entity_id, from_version, to_version,
-                        trigger_node_id, was_conflict, resolution_type, notes, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    audit.log_id,
-                    audit.entity_id,
-                    audit.from_version,
-                    audit.to_version,
-                    audit.trigger_node_id,
-                    audit.was_conflict,
-                    audit.resolution_type,
-                    audit.notes,
-                    audit.created_at
-                ))
+                        trigger_node_id, was_conflict, resolution_type, notes,
+                        created_at, previous_hash, chain_hash, hash_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        audit.log_id,
+                        audit.entity_id,
+                        audit.from_version,
+                        audit.to_version,
+                        audit.trigger_node_id,
+                        audit.was_conflict,
+                        audit.resolution_type,
+                        audit.notes,
+                        audit.created_at,
+                        previous_hash,
+                        chain_hash,
+                        AUDIT_CHAIN_HASH_VERSION,
+                    ),
+                )
+                conn.execute("""
+                    UPDATE entities
+                    SET audit_head_hash = ?, audit_head_version = ?
+                    WHERE entity_id = ?
+                """, (chain_hash, AUDIT_CHAIN_HASH_VERSION, entity_id))
 
                 conn.commit()
 
@@ -246,6 +409,129 @@ class GlobalDatabase:
                     "version": next_version,
                     "state": new_state,
                     "updated_at": now
+                }
+
+    def verify_audit_chain(
+        self,
+        entity_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Verify per-entity audit chains against their stored entity heads."""
+        with self._lock:
+            with self._get_connection() as conn:
+                if entity_id is None:
+                    entities = conn.execute(
+                        """
+                        SELECT entity_id, audit_head_hash, audit_head_version
+                        FROM entities ORDER BY entity_id
+                        """
+                    ).fetchall()
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM audit_logs
+                        ORDER BY entity_id, from_version, to_version, log_id
+                        """
+                    ).fetchall()
+                else:
+                    entities = conn.execute(
+                        """
+                        SELECT entity_id, audit_head_hash, audit_head_version
+                        FROM entities WHERE entity_id = ?
+                        """,
+                        (entity_id,),
+                    ).fetchall()
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM audit_logs WHERE entity_id = ?
+                        ORDER BY from_version, to_version, log_id
+                        """,
+                        (entity_id,),
+                    ).fetchall()
+
+                entity_heads = {row["entity_id"]: row for row in entities}
+                grouped: Dict[str, List[sqlite3.Row]] = {}
+                for row in rows:
+                    grouped.setdefault(row["entity_id"], []).append(row)
+                checked = 0
+
+                for current_entity_id in sorted(
+                    set(entity_heads).union(grouped)
+                ):
+                    head = entity_heads.get(current_entity_id)
+                    if head is None:
+                        return {
+                            "valid": False,
+                            "entries_checked": checked,
+                            "failure": {
+                                "entity_id": current_entity_id,
+                                "log_id": None,
+                                "reason": "Audit entries have no matching entity head.",
+                            },
+                        }
+                    if head["audit_head_version"] != AUDIT_CHAIN_HASH_VERSION:
+                        return {
+                            "valid": False,
+                            "entries_checked": checked,
+                            "failure": {
+                                "entity_id": current_entity_id,
+                                "log_id": None,
+                                "reason": "Entity audit head has an unsupported hash version.",
+                            },
+                        }
+
+                    previous_hash = AUDIT_CHAIN_GENESIS_HASH
+                    for audit_row in grouped.get(current_entity_id, []):
+                        if audit_row["hash_version"] != AUDIT_CHAIN_HASH_VERSION:
+                            return {
+                                "valid": False,
+                                "entries_checked": checked,
+                                "failure": {
+                                    "entity_id": current_entity_id,
+                                    "log_id": audit_row["log_id"],
+                                    "reason": "Audit entry has an unsupported hash version.",
+                                },
+                            }
+                        if audit_row["previous_hash"] != previous_hash:
+                            return {
+                                "valid": False,
+                                "entries_checked": checked,
+                                "failure": {
+                                    "entity_id": current_entity_id,
+                                    "log_id": audit_row["log_id"],
+                                    "reason": "Audit entry previous hash does not match the chain.",
+                                },
+                            }
+                        expected_hash = self._audit_chain_hash(
+                            dict(audit_row),
+                            previous_hash,
+                        )
+                        if audit_row["chain_hash"] != expected_hash:
+                            return {
+                                "valid": False,
+                                "entries_checked": checked,
+                                "failure": {
+                                    "entity_id": current_entity_id,
+                                    "log_id": audit_row["log_id"],
+                                    "reason": "Audit entry content hash does not match.",
+                                },
+                            }
+                        previous_hash = expected_hash
+                        checked += 1
+
+                    if head["audit_head_hash"] != previous_hash:
+                        return {
+                            "valid": False,
+                            "entries_checked": checked,
+                            "failure": {
+                                "entity_id": current_entity_id,
+                                "log_id": None,
+                                "reason": "Entity audit head does not match the chain.",
+                            },
+                        }
+
+                return {
+                    "valid": True,
+                    "entries_checked": checked,
+                    "failure": None,
                 }
 
     def list_audit_logs(self, entity_id: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
