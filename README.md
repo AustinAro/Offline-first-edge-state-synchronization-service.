@@ -84,6 +84,10 @@ The policy is additive and immutable once a field is configured: field types can
 
 List tombstones and register causal metadata are retained indefinitely. There is no safe time-based compaction because replicas may be offline without a fixed limit. Plan storage accordingly; a future compaction protocol must establish causal stability before pruning.
 
+### Resource-aware worker scheduling
+
+The worker can receive a `SyncContext` provider with network class, estimated bandwidth, and battery state. Without a provider, its existing five-item, priority-ordered batch behavior is unchanged. Constrained/metered links and low battery reduce batch size and serialized delta-byte budgets; the core does not read platform telemetry itself. If the highest-priority queued delta alone exceeds the payload budget, it is dispatched by itself and logged as oversized so it cannot starve.
+
 ## Docker
 
 ```powershell

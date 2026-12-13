@@ -131,6 +131,8 @@ class TestSyncDispatchPolicy(unittest.TestCase):
         with self.assertRaises(ValueError):
             SyncContext(estimated_bandwidth_bps=0)
         with self.assertRaises(ValueError):
+            SyncContext(network_class="satellite")
+        with self.assertRaises(ValueError):
             DispatchBudget(batch_size=-1)
 
 
@@ -216,6 +218,61 @@ class TestEdgeBuffer(unittest.TestCase):
         recovered = EdgeBuffer(db_path=self.db_path)
         recovered_items = recovered.get_pending_items(limit=2)
         self.assertTrue(any(item["entity_id"] == "critical" for item in recovered_items))
+
+    def test_payload_budget_preserves_priority_and_selects_only_fitting_items(self):
+        first = PatchDelta(
+            entity_id="first",
+            baseline_version=1,
+            state_snapshot={"text": "a" * 20},
+            origin_node_id="test_node",
+            priority=90,
+        )
+        second = PatchDelta(
+            entity_id="second",
+            baseline_version=1,
+            state_snapshot={"text": "b" * 20},
+            origin_node_id="test_node",
+            priority=80,
+        )
+        self.buffer.enqueue_delta(first)
+        self.buffer.enqueue_delta(second)
+        budget = len(first.model_dump_json().encode("utf-8"))
+
+        pending = self.buffer.get_pending_items(
+            limit=5,
+            max_payload_bytes=budget,
+        )
+
+        self.assertEqual([item["delta_id"] for item in pending], [first.delta_id])
+        self.assertFalse(pending[0]["exceeds_payload_budget"])
+        self.assertLessEqual(pending[0]["payload_bytes"], budget)
+
+    def test_oversized_high_priority_item_is_dispatched_alone(self):
+        oversized = PatchDelta(
+            entity_id="oversized",
+            baseline_version=1,
+            state_snapshot={"text": "x" * 500},
+            origin_node_id="test_node",
+            priority=100,
+        )
+        following = PatchDelta(
+            entity_id="following",
+            baseline_version=1,
+            state_snapshot={"text": "small"},
+            origin_node_id="test_node",
+            priority=90,
+        )
+        self.buffer.enqueue_delta(oversized)
+        self.buffer.enqueue_delta(following)
+
+        pending = self.buffer.get_pending_items(
+            limit=5,
+            max_payload_bytes=64,
+        )
+
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["delta_id"], oversized.delta_id)
+        self.assertTrue(pending[0]["exceeds_payload_budget"])
 
     def test_failed_item_moves_to_dead_letter_after_retry_limit(self):
         delta = PatchDelta(
@@ -400,6 +457,27 @@ class TestCrossEntityWorker(unittest.TestCase):
         synced = worker.sync_step()
 
         self.assertEqual(synced, 2)
+
+    def test_worker_applies_context_policy_to_batch_size(self):
+        for index in range(3):
+            self.buffer.enqueue_delta(
+                PatchDelta(
+                    entity_id=f"entity-{index}",
+                    baseline_version=1,
+                    state_snapshot={"index": index},
+                    origin_node_id="node",
+                )
+            )
+        transport = CrossEntityTransport()
+        worker = SyncWorker(
+            node_id="node",
+            buffer=self.buffer,
+            transport=transport,
+            context_provider=lambda: SyncContext(network_class="constrained"),
+        )
+
+        self.assertEqual(worker.sync_step(), 2)
+        self.assertEqual(len(self.buffer.get_pending_items()), 1)
 
     def test_interrupted_inflight_delta_syncs_after_buffer_restart(self):
         delta = PatchDelta(

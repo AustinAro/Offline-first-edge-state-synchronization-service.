@@ -165,8 +165,19 @@ class EdgeBuffer:
                 conn.commit()
                 return cursor.lastrowid
 
-    def get_pending_items(self, limit: int = 10) -> List[Dict[str, Any]]:
+    def get_pending_items(
+        self,
+        limit: int = 10,
+        max_payload_bytes: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
         """Fetch pending items ready for sync worker push."""
+        if limit < 0:
+            raise ValueError("limit cannot be negative")
+        if max_payload_bytes is not None and max_payload_bytes <= 0:
+            raise ValueError("max_payload_bytes must be positive")
+        if limit == 0:
+            return []
+
         with self._lock:
             with self._get_connection() as conn:
                 now = utc_now_iso()
@@ -180,15 +191,45 @@ class EdgeBuffer:
                 """, (now, limit)).fetchall()
 
                 results = []
+                payload_bytes = 0
                 for row in rows:
+                    item_bytes = len(row["delta_json"].encode("utf-8"))
+                    exceeds_budget = (
+                        max_payload_bytes is not None
+                        and item_bytes > max_payload_bytes
+                    )
+                    if exceeds_budget:
+                        if results:
+                            break
+                        results.append({
+                            "queue_id": row["queue_id"],
+                            "delta_id": row["delta_id"],
+                            "entity_id": row["entity_id"],
+                            "baseline_version": row["baseline_version"],
+                            "delta": PatchDelta.model_validate_json(row["delta_json"]),
+                            "retry_count": row["retry_count"],
+                            "payload_bytes": item_bytes,
+                            "exceeds_payload_budget": True,
+                        })
+                        break
+
+                    if (
+                        max_payload_bytes is not None
+                        and payload_bytes + item_bytes > max_payload_bytes
+                    ):
+                        break
+
                     results.append({
                         "queue_id": row["queue_id"],
                         "delta_id": row["delta_id"],
                         "entity_id": row["entity_id"],
                         "baseline_version": row["baseline_version"],
                         "delta": PatchDelta.model_validate_json(row["delta_json"]),
-                        "retry_count": row["retry_count"]
+                        "retry_count": row["retry_count"],
+                        "payload_bytes": item_bytes,
+                        "exceeds_payload_budget": False,
                     })
+                    payload_bytes += item_bytes
                 return results
 
     def mark_in_flight(self, queue_id: int) -> None:

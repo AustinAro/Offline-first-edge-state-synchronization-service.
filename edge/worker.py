@@ -34,6 +34,14 @@ class SyncContext:
     is_charging: Optional[bool] = None
 
     def __post_init__(self):
+        if self.network_class not in {
+            "unknown",
+            "offline",
+            "constrained",
+            "metered",
+            "unmetered",
+        }:
+            raise ValueError("Unsupported network_class")
         if (
             self.estimated_bandwidth_bps is not None
             and self.estimated_bandwidth_bps <= 0
@@ -188,7 +196,10 @@ class SyncWorker:
         if budget.batch_size == 0:
             return 0
 
-        pending_items = self.buffer.get_pending_items(limit=budget.batch_size)
+        pending_items = self.buffer.get_pending_items(
+            limit=budget.batch_size,
+            max_payload_bytes=budget.max_payload_bytes,
+        )
         if not pending_items:
             return 0
 
@@ -198,6 +209,14 @@ class SyncWorker:
         processed_entities = set()
 
         for item_index, item in enumerate(pending_items):
+            if item.get("exceeds_payload_budget"):
+                logger.warning(
+                    "Dispatching oversized high-priority queue item queue_id=%s "
+                    "payload_bytes=%s budget_bytes=%s as a single-item batch",
+                    item["queue_id"],
+                    item["payload_bytes"],
+                    budget.max_payload_bytes,
+                )
             queue_id = item["queue_id"]
             delta = item["delta"]
             entity_id = item["entity_id"]
