@@ -7,14 +7,125 @@ verifies transport availability, and synchronizes with the Central Server.
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from copy import deepcopy
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Literal, Optional, Protocol
 from core.models import SyncPayload
 from edge.buffer import EdgeBuffer
 from transport.client import TransportClient, NetworkDroppedException
 from core.diff_engine import DiffEngine
 
 logger = logging.getLogger("EdgeSyncWorker")
+
+
+@dataclass(frozen=True)
+class SyncContext:
+    """Optional device/network telemetry supplied by a platform adapter."""
+
+    network_class: Literal[
+        "unknown",
+        "offline",
+        "constrained",
+        "metered",
+        "unmetered",
+    ] = "unknown"
+    estimated_bandwidth_bps: Optional[int] = None
+    battery_percentage: Optional[int] = None
+    is_charging: Optional[bool] = None
+
+    def __post_init__(self):
+        if (
+            self.estimated_bandwidth_bps is not None
+            and self.estimated_bandwidth_bps <= 0
+        ):
+            raise ValueError("estimated_bandwidth_bps must be positive")
+        if self.battery_percentage is not None and not (
+            0 <= self.battery_percentage <= 100
+        ):
+            raise ValueError("battery_percentage must be between 0 and 100")
+
+
+@dataclass(frozen=True)
+class DispatchBudget:
+    """Maximum queued work selected for one worker iteration."""
+
+    batch_size: int
+    max_payload_bytes: Optional[int] = None
+
+    def __post_init__(self):
+        if self.batch_size < 0:
+            raise ValueError("batch_size cannot be negative")
+        if self.max_payload_bytes is not None and self.max_payload_bytes <= 0:
+            raise ValueError("max_payload_bytes must be positive")
+
+
+class SyncContextProvider(Protocol):
+    def __call__(self) -> SyncContext:
+        """Return the latest available platform telemetry."""
+
+
+class SyncDispatchPolicy:
+    """Deterministic bounded dispatch policy; no telemetry preserves legacy defaults."""
+
+    def __init__(
+        self,
+        default_batch_size: int = 5,
+        maximum_batch_size: int = 5,
+        low_bandwidth_threshold_bps: int = 256_000,
+        medium_bandwidth_threshold_bps: int = 2_000_000,
+        low_battery_threshold: int = 20,
+    ):
+        if default_batch_size < 1:
+            raise ValueError("default_batch_size must be positive")
+        if maximum_batch_size < default_batch_size:
+            raise ValueError("maximum_batch_size must cover the default batch")
+        if (
+            low_bandwidth_threshold_bps <= 0
+            or medium_bandwidth_threshold_bps <= low_bandwidth_threshold_bps
+        ):
+            raise ValueError("Bandwidth thresholds must be positive and ordered")
+        if not 0 <= low_battery_threshold <= 100:
+            raise ValueError("low_battery_threshold must be between 0 and 100")
+        self.default_batch_size = default_batch_size
+        self.maximum_batch_size = maximum_batch_size
+        self.low_bandwidth_threshold_bps = low_bandwidth_threshold_bps
+        self.medium_bandwidth_threshold_bps = medium_bandwidth_threshold_bps
+        self.low_battery_threshold = low_battery_threshold
+
+    def decide(self, context: Optional[SyncContext]) -> DispatchBudget:
+        if context is None:
+            return DispatchBudget(self.default_batch_size)
+        if context.network_class == "offline":
+            return DispatchBudget(batch_size=0)
+
+        batch_size = self.default_batch_size
+        payload_budget = None
+        bandwidth = context.estimated_bandwidth_bps
+
+        if bandwidth is not None:
+            if bandwidth < self.low_bandwidth_threshold_bps:
+                batch_size = 1
+                payload_budget = 64 * 1024
+            elif bandwidth < self.medium_bandwidth_threshold_bps:
+                batch_size = min(batch_size, 2)
+                payload_budget = 256 * 1024
+
+        if context.network_class in {"constrained", "metered"}:
+            batch_size = min(batch_size, 2)
+            payload_budget = min(payload_budget or 256 * 1024, 256 * 1024)
+
+        if (
+            context.battery_percentage is not None
+            and context.battery_percentage < self.low_battery_threshold
+            and context.is_charging is not True
+        ):
+            batch_size = min(batch_size, 1)
+            payload_budget = min(payload_budget or 128 * 1024, 128 * 1024)
+
+        return DispatchBudget(
+            batch_size=min(batch_size, self.maximum_batch_size),
+            max_payload_bytes=payload_budget,
+        )
 
 
 class SyncWorker:
@@ -29,13 +140,17 @@ class SyncWorker:
         buffer: EdgeBuffer,
         transport: TransportClient,
         poll_interval: float = 1.0,
-        on_sync_event: Optional[Callable[[str, dict], None]] = None
+        on_sync_event: Optional[Callable[[str, dict], None]] = None,
+        context_provider: Optional[SyncContextProvider] = None,
+        dispatch_policy: Optional[SyncDispatchPolicy] = None,
     ):
         self.node_id = node_id
         self.buffer = buffer
         self.transport = transport
         self.poll_interval = poll_interval
         self.on_sync_event = on_sync_event
+        self.context_provider = context_provider
+        self.dispatch_policy = dispatch_policy or SyncDispatchPolicy()
         self._running = False
         self._thread: Optional[threading.Thread] = None
 
@@ -68,7 +183,12 @@ class SyncWorker:
         Execute a single sync iteration.
         Returns the number of successfully synced queue items.
         """
-        pending_items = self.buffer.get_pending_items(limit=5)
+        context = self.context_provider() if self.context_provider else None
+        budget = self.dispatch_policy.decide(context)
+        if budget.batch_size == 0:
+            return 0
+
+        pending_items = self.buffer.get_pending_items(limit=budget.batch_size)
         if not pending_items:
             return 0
 

@@ -13,7 +13,12 @@ from core.models import (
     ReplicatedListState,
 )
 from edge.buffer import EdgeBuffer
-from edge.worker import SyncWorker
+from edge.worker import (
+    DispatchBudget,
+    SyncContext,
+    SyncDispatchPolicy,
+    SyncWorker,
+)
 from core.models import SyncResponse
 from core.diff_engine import DiffEngine
 from core.signatures import verify_delta_signature
@@ -68,6 +73,65 @@ class TestTransportFaultSimulation(unittest.TestCase):
                     TransportClient(simulated_latency_sec=timing)
                 with self.assertRaises(ValueError):
                     TransportClient(simulated_jitter_sec=timing)
+
+
+class TestSyncDispatchPolicy(unittest.TestCase):
+    def setUp(self):
+        self.policy = SyncDispatchPolicy()
+
+    def test_missing_and_normal_context_preserve_default_batch(self):
+        self.assertEqual(self.policy.decide(None), DispatchBudget(batch_size=5))
+        self.assertEqual(
+            self.policy.decide(SyncContext(network_class="unmetered")),
+            DispatchBudget(batch_size=5),
+        )
+
+    def test_low_bandwidth_and_constrained_network_bound_dispatch(self):
+        low_bandwidth = self.policy.decide(
+            SyncContext(
+                network_class="unmetered",
+                estimated_bandwidth_bps=128_000,
+            )
+        )
+        constrained = self.policy.decide(
+            SyncContext(network_class="constrained")
+        )
+
+        self.assertEqual(low_bandwidth, DispatchBudget(1, 64 * 1024))
+        self.assertEqual(constrained, DispatchBudget(2, 256 * 1024))
+
+    def test_low_battery_limits_batch_unless_charging(self):
+        low_battery = self.policy.decide(
+            SyncContext(
+                network_class="unmetered",
+                battery_percentage=10,
+                is_charging=False,
+            )
+        )
+        charging = self.policy.decide(
+            SyncContext(
+                network_class="unmetered",
+                battery_percentage=10,
+                is_charging=True,
+            )
+        )
+
+        self.assertEqual(low_battery, DispatchBudget(1, 128 * 1024))
+        self.assertEqual(charging, DispatchBudget(5))
+
+    def test_offline_context_disables_dispatch(self):
+        self.assertEqual(
+            self.policy.decide(SyncContext(network_class="offline")),
+            DispatchBudget(batch_size=0),
+        )
+
+    def test_invalid_context_and_budget_are_rejected(self):
+        with self.assertRaises(ValueError):
+            SyncContext(battery_percentage=101)
+        with self.assertRaises(ValueError):
+            SyncContext(estimated_bandwidth_bps=0)
+        with self.assertRaises(ValueError):
+            DispatchBudget(batch_size=-1)
 
 
 class TestEdgeBuffer(unittest.TestCase):
