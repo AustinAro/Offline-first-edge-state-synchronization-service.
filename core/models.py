@@ -6,8 +6,8 @@ conflict detection records, and agentic reconciliation results.
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union
-from pydantic import BaseModel, Field
+from typing import Any, Dict, List, Optional, Tuple, Union
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic import model_validator
 import uuid
 
@@ -15,6 +15,88 @@ import uuid
 def utc_now_iso() -> str:
     """Return current UTC timestamp formatted in ISO 8601."""
     return datetime.now(timezone.utc).isoformat()
+
+
+class CrdtDot(BaseModel):
+    """Globally unique operation identity within a CRDT replication group."""
+
+    model_config = ConfigDict(frozen=True)
+
+    replica_id: str = Field(min_length=1)
+    counter: int = Field(gt=0)
+
+
+class ReplicatedListElement(BaseModel):
+    """Immutable RGA-style list insertion anchored after another element."""
+
+    model_config = ConfigDict(frozen=True)
+
+    dot: CrdtDot
+    after: Optional[CrdtDot] = None
+    value: Any
+
+
+class ReplicatedListState(BaseModel):
+    """Ordered-list elements and permanent deletion tombstones."""
+
+    model_config = ConfigDict(frozen=True)
+
+    elements: Tuple[ReplicatedListElement, ...] = ()
+    deleted: Tuple[CrdtDot, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_unique_dots(self):
+        element_dots = [
+            (element.dot.replica_id, element.dot.counter)
+            for element in self.elements
+        ]
+        if len(element_dots) != len(set(element_dots)):
+            raise ValueError("Replicated list element dots must be unique")
+
+        deleted_dots = [
+            (dot.replica_id, dot.counter)
+            for dot in self.deleted
+        ]
+        if len(deleted_dots) != len(set(deleted_dots)):
+            raise ValueError("Replicated list tombstones must be unique")
+        return self
+
+
+class MultiValueRegisterEntry(BaseModel):
+    """One causally identified value in a multi-value register."""
+
+    model_config = ConfigDict(frozen=True)
+
+    dot: CrdtDot
+    value: Any
+
+
+class MultiValueRegisterState(BaseModel):
+    """Register values plus the causal version vector that observed them."""
+
+    model_config = ConfigDict(frozen=True)
+
+    context: Tuple[Tuple[str, int], ...] = ()
+    values: Tuple[MultiValueRegisterEntry, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_context_and_values(self):
+        vector: Dict[str, int] = {}
+        for replica_id, counter in self.context:
+            if not replica_id or counter <= 0 or replica_id in vector:
+                raise ValueError("Register context must contain unique positive counters")
+            vector[replica_id] = counter
+
+        value_dots = []
+        for entry in self.values:
+            dot_key = (entry.dot.replica_id, entry.dot.counter)
+            value_dots.append(dot_key)
+            if vector.get(entry.dot.replica_id, 0) < entry.dot.counter:
+                raise ValueError("Register context must observe every live value")
+
+        if len(value_dots) != len(set(value_dots)):
+            raise ValueError("Register value dots must be unique")
+        return self
 
 
 class QueueItemStatus(str, Enum):
