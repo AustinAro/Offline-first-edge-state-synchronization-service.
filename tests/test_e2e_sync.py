@@ -34,6 +34,8 @@ class TestE2ESync(unittest.TestCase):
             "test_edge_clean.db",
             "test_edge_conflict.db",
             "test_edge_recovery.db",
+            "test_edge_node_a.db",
+            "test_edge_node_b.db",
         ]:
             if os.path.exists(f):
                 try:
@@ -171,6 +173,69 @@ class TestE2ESync(unittest.TestCase):
         self.assertEqual(data["current_state"]["triage"]["urgency"], "CRITICAL")
         # Rule 1: Inventory arithmetic deduction from baseline (100 base + 20 HQ - 50 Medic = 70)
         self.assertEqual(data["current_state"]["inventory"]["painkiller_50mg"], 70)
+
+    def test_two_offline_nodes_converge_after_reconnect(self):
+        entity_id = "test_multi_node_recovery"
+        initial_state = {
+            "status": "STABLE",
+            "inventory": {"bandage": 100},
+            "medical_logs": [],
+            "supply_logs": [],
+        }
+        db.initialize_entity(entity_id, initial_state, initial_version=1)
+
+        node_a = EdgeDevice(node_id="tablet_a", db_path="test_edge_node_a.db")
+        node_b = EdgeDevice(node_id="tablet_b", db_path="test_edge_node_b.db")
+        for node in (node_a, node_b):
+            node.buffer.clear_all()
+            node.load_initial_baseline(entity_id, 1, initial_state)
+
+        delta_a = node_a.log_medical_treatment(
+            entity_id=entity_id,
+            patient_id="P-100",
+            medication="bandage",
+            dosage_mg=10,
+            triage_level="CRITICAL",
+            doctor_or_medic="Medic_A",
+        )
+        delta_b = node_b.log_inventory_restock(
+            entity_id=entity_id,
+            item_name="bandage",
+            quantity=20,
+            officer="Supply_B",
+        )
+
+        for node, delta in ((node_a, delta_a), (node_b, delta_b)):
+            response = self.client.post(
+                "/api/sync",
+                json={
+                    "sync_id": delta.delta_id,
+                    "node_id": node.node_id,
+                    "entity_id": entity_id,
+                    "baseline_version": delta.baseline_version,
+                    "delta": delta.model_dump(mode="json"),
+                },
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+
+        merged = db.get_entity(entity_id)
+        self.assertEqual(merged["version"], 3)
+        self.assertEqual(merged["state"]["inventory"]["bandage"], 110)
+        self.assertEqual(merged["state"]["triage"]["urgency"], "CRITICAL")
+        self.assertEqual(len(db.list_audit_logs(entity_id=entity_id)), 2)
+
+        duplicate = self.client.post(
+            "/api/sync",
+            json={
+                "sync_id": delta_a.delta_id,
+                "node_id": node_a.node_id,
+                "entity_id": entity_id,
+                "baseline_version": delta_a.baseline_version,
+                "delta": delta_a.model_dump(mode="json"),
+            },
+        )
+        self.assertEqual(duplicate.status_code, 200, duplicate.text)
+        self.assertEqual(db.get_entity(entity_id)["version"], 3)
 
     def test_duplicate_sync_request_is_idempotent(self):
         entity_id = "test_idempotent"
