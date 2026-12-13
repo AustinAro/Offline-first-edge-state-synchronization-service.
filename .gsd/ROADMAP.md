@@ -26,7 +26,7 @@ The initial industry-readiness milestone is implemented and its test report reco
 **Plans:** `6.1-PLAN.md`, `6.2-PLAN.md`, `6.3-PLAN.md`
 
 ### Phase 7: Explicit Conflict Data Types
-**Status:** planned
+**Status:** in progress
 **Objective:** Add opt-in ordered-list CRDT and multi-value register semantics without changing existing JSON merge behavior by default.
 **Plans:** `7.1-PLAN.md`, `7.2-PLAN.md`
 
@@ -58,6 +58,6 @@ These are retained as research directions from `improvements.txt`, not promises 
 | 1-4 | complete | Initial industry-readiness milestone |
 | 5 | complete | 2/2 |
 | 6 | complete | 3/3 |
-| 7 | planned | 0/2 |
+| 7 | in progress | 1/2 |
 | 8 | planned | 0/2 |
 | 9 | planned | 0/1 |
