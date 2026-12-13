@@ -10,7 +10,14 @@ from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
-from core.models import PatchDelta, SyncResponse
+from core.crdt import insert_replicated_list_element
+from core.models import (
+    CrdtDot,
+    CrdtFieldUpdate,
+    PatchDelta,
+    ReplicatedListState,
+    SyncResponse,
+)
 from edge.simulator import EdgeDevice
 from server.app import app, db
 from transport.client import NetworkDroppedException
@@ -131,6 +138,85 @@ class TestSyncFaultMatrix(unittest.TestCase):
         self.assertEqual(device.buffer.get_queue_stats()["DEAD_LETTER"], 1)
         self.assertEqual(db.get_entity(entity_id)["version"], 2)
         self.assertEqual(db.get_entity(entity_id)["state"]["status"], "WARNING")
+
+    def test_two_nodes_reconnect_in_reverse_order_and_converge(self):
+        entity_id = "fault-matrix-crdt"
+        initial_state = {"events": []}
+        db.initialize_entity(entity_id, initial_state, initial_version=1)
+        policy_response = self.client.put(
+            f"/api/crdt-policy/{entity_id}",
+            json={"fields": {"events": "ordered_list"}},
+        )
+        self.assertEqual(policy_response.status_code, 200, policy_response.text)
+        policy = policy_response.json()
+        base_state = ReplicatedListState.model_validate(
+            policy["states"]["events"]["state"]
+        )
+
+        devices = {}
+        for node_id, actions in (
+            ("node-a", ["offline", "deliver"]),
+            ("node-b", ["commit_then_drop", "delayed_duplicate"]),
+        ):
+            device = self.make_device(
+                node_id,
+                os.path.join(self.test_dir, f"{node_id}.db"),
+                self.client,
+                actions,
+            )
+            device.load_initial_baseline(entity_id, 1, initial_state)
+            node_state = insert_replicated_list_element(
+                base_state,
+                CrdtDot(replica_id=node_id, counter=1),
+                node_id,
+            )
+            device.apply_action(
+                entity_id,
+                lambda state, node_id=node_id: state["events"].append(node_id),
+                crdt_updates={
+                    "events": CrdtFieldUpdate(
+                        policy_version=policy["policy_version"],
+                        kind="ordered_list",
+                        state=node_state,
+                    )
+                },
+            )
+            devices[node_id] = device
+
+        node_a = devices["node-a"]
+        node_b = devices["node-b"]
+        node_a_delta = node_a.buffer.get_pending_items()[0]["delta"]
+        self.assertEqual(node_a.worker.sync_step(), 0)
+        self.assertEqual(db.get_entity(entity_id)["version"], 1)
+
+        node_b_delta = node_b.buffer.get_pending_items()[0]["delta"]
+        self.assertEqual(node_b.worker.sync_step(), 0)
+        self.assertEqual(db.get_entity(entity_id)["version"], 2)
+        self.make_retryable(node_b.buffer, node_b_delta.delta_id)
+        with patch("tests.test_sync_faults.time.sleep") as sleep:
+            self.assertEqual(node_b.worker.sync_step(), 1)
+        sleep.assert_called_once_with(3.0)
+        self.assertEqual(db.get_entity(entity_id)["version"], 2)
+
+        self.make_retryable(node_a.buffer, node_a_delta.delta_id)
+        self.assertEqual(node_a.worker.sync_step(), 1)
+        server_record = db.get_entity(entity_id)
+        self.assertEqual(server_record["version"], 3)
+        self.assertEqual(server_record["state"]["events"], ["node-a", "node-b"])
+        self.assertEqual(node_a.buffer.get_queue_stats()["SYNCED"], 1)
+        self.assertEqual(node_b.buffer.get_queue_stats()["SYNCED"], 1)
+        self.assertTrue(db.verify_audit_chain(entity_id)["valid"])
+
+        node_b.buffer.set_baseline(
+            entity_id,
+            server_record["version"],
+            server_record["state"],
+        )
+        self.assertEqual(
+            node_a.buffer.get_baseline(entity_id),
+            node_b.buffer.get_baseline(entity_id),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

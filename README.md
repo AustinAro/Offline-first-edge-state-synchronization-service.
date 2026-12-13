@@ -101,6 +101,8 @@ docker compose up --build
 python -m unittest discover -s tests -v
 ```
 
+The deterministic fault matrix in `tests/test_sync_faults.py` uses scripted offline transitions, response loss, delay, duplicate delivery, and reconnect order without live network services or timing-dependent assertions.
+
 ## Data durability
 
 - SQLite runs with WAL and full synchronization.
