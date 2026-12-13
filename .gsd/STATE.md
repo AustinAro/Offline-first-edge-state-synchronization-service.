@@ -4,7 +4,7 @@
 - **Milestone**: Offline-first reliability and edge evolution
 - **Phase**: 6 - Mutation Provenance and Audit Integrity
 - **Plan**: 6.1 - Define Signed Mutation Contract
-- **Status**: Ready; Phase 5 complete
+- **Status**: In progress
 
 ## Verified Baseline
 - Initial industry-readiness implementation is present.
