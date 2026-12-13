@@ -21,7 +21,7 @@ The initial industry-readiness milestone is implemented and its test report reco
 **Plans:** `5.1-PLAN.md`, `5.2-PLAN.md`
 
 ### Phase 6: Mutation Provenance and Audit Integrity
-**Status:** planned
+**Status:** in progress
 **Objective:** Authenticate queued offline mutations per node and detect tampering of committed audit history.
 **Plans:** `6.1-PLAN.md`, `6.2-PLAN.md`, `6.3-PLAN.md`
 
@@ -57,7 +57,7 @@ These are retained as research directions from `improvements.txt`, not promises 
 |---|---|---|
 | 1-4 | complete | Initial industry-readiness milestone |
 | 5 | complete | 2/2 |
-| 6 | planned | 0/3 |
+| 6 | in progress | 2/3 |
 | 7 | planned | 0/2 |
 | 8 | planned | 0/2 |
 | 9 | planned | 0/1 |
