@@ -110,6 +110,12 @@ python -m unittest discover -s tests -v
 - Restore requires stopping writers and replacing the database file with a verified backup.
 - The audit chain is tamper-evident, not tamper-proof: a database administrator able to rewrite both the history and its head can recompute it. Anchor audit-head checkpoints outside the database when that threat is in scope.
 
+### Explicit retention and compaction
+
+No retention runs automatically. `EdgeBuffer.cleanup_retention(cutoff, dry_run=True)` reports eligible synced queue items and stale baselines; after reviewing the report, pass `dry_run=False` to delete them. The cutoff must be an ISO-8601 timestamp with timezone. Pending, in-flight, failed, and dead-letter items are protected, and baselines with unsynced work are retained. If a stale baseline is evicted, the edge device blocks edits for that entity until it loads a fresh authoritative baseline. Export dead-letter records before any separate manual disposition.
+
+`GlobalDatabase.compact_storage(dry_run=True)` reports SQLite free pages and estimated reclaimable bytes. Use `dry_run=False` to run `VACUUM`; logical records remain intact. Audit history, sync idempotency records, and CRDT causal metadata are deliberately not pruned: the service has no external audit checkpoint, idempotency expiry contract, or all-replica causal-stability acknowledgement.
+
 ## Security
 
 - Restrict CORS through `SYNC_ALLOWED_ORIGINS`.

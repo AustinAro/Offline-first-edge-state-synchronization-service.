@@ -5,6 +5,7 @@ Stores persistent master entity records, version numbers, and audit histories.
 
 import json
 import hashlib
+import os
 import sqlite3
 import threading
 from typing import Any, Dict, List, Optional
@@ -244,6 +245,41 @@ class GlobalDatabase:
                     destination_conn.commit()
                 finally:
                     destination_conn.close()
+
+    def compact_storage(self, dry_run: bool = True) -> Dict[str, Any]:
+        """Report or reclaim SQLite free pages without pruning logical records."""
+        with self._lock:
+            with self._get_connection() as conn:
+                page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+                page_count = conn.execute("PRAGMA page_count").fetchone()[0]
+                freelist_count = conn.execute(
+                    "PRAGMA freelist_count"
+                ).fetchone()[0]
+                file_bytes_before = (
+                    os.path.getsize(self.db_path)
+                    if os.path.isfile(self.db_path)
+                    else None
+                )
+                if not dry_run:
+                    conn.execute("VACUUM")
+                    page_count = conn.execute("PRAGMA page_count").fetchone()[0]
+                    freelist_count = conn.execute(
+                        "PRAGMA freelist_count"
+                    ).fetchone()[0]
+                file_bytes_after = (
+                    os.path.getsize(self.db_path)
+                    if os.path.isfile(self.db_path)
+                    else None
+                )
+                return {
+                    "dry_run": dry_run,
+                    "file_bytes_before": file_bytes_before,
+                    "file_bytes_after": file_bytes_after,
+                    "page_size": page_size,
+                    "page_count": page_count,
+                    "reclaimable_pages": freelist_count,
+                    "reclaimable_bytes": freelist_count * page_size,
+                }
 
     def get_sync_result(self, sync_id: str) -> Optional[Dict[str, Any]]:
         """Return the cached result for an already processed sync request."""

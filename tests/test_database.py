@@ -70,6 +70,29 @@ class TestGlobalDatabase(unittest.TestCase):
             "STABLE",
         )
 
+    def test_compaction_reports_dry_run_and_preserves_logical_records(self):
+        self.db.initialize_entity("incident", {"status": "STABLE"}, 1)
+        self.db.commit_state(
+            "incident",
+            expected_version=1,
+            new_state={"status": "WARNING"},
+            trigger_node_id="node-1",
+            was_conflict=False,
+            resolution_type="DIRECT",
+        )
+
+        report = self.db.compact_storage(dry_run=True)
+        self.assertTrue(report["dry_run"])
+        self.assertGreater(report["page_size"], 0)
+        self.assertGreaterEqual(report["reclaimable_bytes"], 0)
+        self.assertEqual(self.db.get_entity("incident")["version"], 2)
+
+        compacted = self.db.compact_storage(dry_run=False)
+        self.assertFalse(compacted["dry_run"])
+        self.assertEqual(self.db.get_entity("incident")["version"], 2)
+        self.assertEqual(len(self.db.list_audit_logs("incident")), 1)
+        self.assertTrue(self.db.verify_audit_chain("incident")["valid"])
+
     def test_audit_chain_verifies_and_detects_modified_entry(self):
         self.db.initialize_entity("incident", {"status": "STABLE"}, 1)
         for version in (1, 2):

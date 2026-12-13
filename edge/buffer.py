@@ -10,6 +10,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from core.models import PatchDelta, QueueItemStatus, utc_now_iso
+from core.retention import normalize_retention_cutoff
 from core.signatures import sign_delta, verify_delta_signature
 
 
@@ -82,6 +83,12 @@ class EdgeBuffer:
                     );
                 """)
                 conn.execute("""
+                    CREATE TABLE IF NOT EXISTS evicted_baselines (
+                        entity_id TEXT PRIMARY KEY,
+                        evicted_at TEXT NOT NULL
+                    );
+                """)
+                conn.execute("""
                     UPDATE offline_queue
                     SET status = 'FAILED',
                             error_message = 'Recovered from interrupted in-flight transmission'
@@ -123,6 +130,10 @@ class EdgeBuffer:
                         state_json=excluded.state_json,
                         updated_at=excluded.updated_at
                 """, (entity_id, version, json.dumps(state), utc_now_iso()))
+                conn.execute(
+                    "DELETE FROM evicted_baselines WHERE entity_id = ?",
+                    (entity_id,),
+                )
                 conn.commit()
 
     def get_baseline(self, entity_id: str) -> Optional[Dict[str, Any]]:
@@ -139,6 +150,16 @@ class EdgeBuffer:
                         "state": json.loads(row["state_json"])
                     }
                 return None
+
+    def was_baseline_evicted(self, entity_id: str) -> bool:
+        """Return whether retention removed a previously cached entity baseline."""
+        with self._lock:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM evicted_baselines WHERE entity_id = ?",
+                    (entity_id,),
+                ).fetchone()
+                return row is not None
 
     # --- Queue Management ---
 
@@ -335,10 +356,90 @@ class EdgeBuffer:
                     stats[row["status"]] = row["cnt"]
                 return stats
 
+    def cleanup_retention(
+        self,
+        cutoff: str,
+        dry_run: bool = True,
+    ) -> Dict[str, Any]:
+        """Prune old synced records and safe-to-evict baselines explicitly."""
+        normalized_cutoff = normalize_retention_cutoff(cutoff)
+        protected_statuses = (
+            QueueItemStatus.PENDING.value,
+            QueueItemStatus.IN_FLIGHT.value,
+            QueueItemStatus.FAILED.value,
+            QueueItemStatus.DEAD_LETTER.value,
+        )
+        placeholders = ", ".join("?" for _ in protected_statuses)
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                synced_rows = conn.execute(
+                    """
+                    SELECT queue_id FROM offline_queue
+                    WHERE status = ? AND created_at < ?
+                    """,
+                    (QueueItemStatus.SYNCED.value, normalized_cutoff),
+                ).fetchall()
+                baseline_rows = conn.execute(
+                    f"""
+                    SELECT baseline.entity_id FROM entity_baseline AS baseline
+                    WHERE baseline.updated_at < ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM offline_queue AS queued
+                          WHERE queued.entity_id = baseline.entity_id
+                            AND queued.status IN ({placeholders})
+                      )
+                    """,
+                    (normalized_cutoff, *protected_statuses),
+                ).fetchall()
+
+                if not dry_run:
+                    conn.executemany(
+                        "DELETE FROM offline_queue WHERE queue_id = ?",
+                        [(row["queue_id"],) for row in synced_rows],
+                    )
+                    evicted_at = utc_now_iso()
+                    conn.executemany(
+                        """
+                        INSERT INTO evicted_baselines (entity_id, evicted_at)
+                        VALUES (?, ?)
+                        ON CONFLICT(entity_id) DO UPDATE SET
+                            evicted_at = excluded.evicted_at
+                        """,
+                        [(row["entity_id"], evicted_at) for row in baseline_rows],
+                    )
+                    conn.executemany(
+                        "DELETE FROM entity_baseline WHERE entity_id = ?",
+                        [(row["entity_id"],) for row in baseline_rows],
+                    )
+                    conn.commit()
+                else:
+                    conn.rollback()
+
+                return {
+                    "dry_run": dry_run,
+                    "cutoff": normalized_cutoff,
+                    "synced_queue_records": len(synced_rows),
+                    "stale_baselines": len(baseline_rows),
+                    "protected_unsynced_records": sum(
+                        self._count_status(conn, status)
+                        for status in protected_statuses
+                    ),
+                }
+
+    @staticmethod
+    def _count_status(conn: sqlite3.Connection, status: str) -> int:
+        row = conn.execute(
+            "SELECT COUNT(*) AS count FROM offline_queue WHERE status = ?",
+            (status,),
+        ).fetchone()
+        return row["count"]
+
     def clear_all(self) -> None:
         """Purge buffer tables (useful for tests and resets)."""
         with self._lock:
             with self._get_connection() as conn:
                 conn.execute("DELETE FROM offline_queue")
                 conn.execute("DELETE FROM entity_baseline")
+                conn.execute("DELETE FROM evicted_baselines")
                 conn.commit()

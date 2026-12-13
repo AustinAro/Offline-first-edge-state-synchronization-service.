@@ -82,6 +82,10 @@ class EdgeDevice:
         and safely buffers it into the SQLite queue.
         """
         cached = self.buffer.get_baseline(entity_id)
+        if cached is None and self.buffer.was_baseline_evicted(entity_id):
+            raise ValueError(
+                f"Baseline for '{entity_id}' was evicted; refresh it before editing"
+            )
         baseline_version = cached["version"] if cached else 0
         baseline_state = cached["state"] if cached else {}
 

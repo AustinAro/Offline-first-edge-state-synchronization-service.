@@ -1,5 +1,6 @@
 """Unit tests for SQLite Edge Buffer Queue."""
 import os
+import sqlite3
 import shutil
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ from core.models import (
     ReplicatedListState,
 )
 from edge.buffer import EdgeBuffer
+from edge.simulator import EdgeDevice
 from edge.worker import (
     DispatchBudget,
     SyncContext,
@@ -273,6 +275,101 @@ class TestEdgeBuffer(unittest.TestCase):
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["delta_id"], oversized.delta_id)
         self.assertTrue(pending[0]["exceeds_payload_budget"])
+
+    def test_retention_dry_run_and_execution_preserve_unsynced_records(self):
+        queue_ids = {}
+        for status in ("synced", "pending", "in_flight", "failed", "dead_letter"):
+            delta = PatchDelta(
+                entity_id=status,
+                baseline_version=1,
+                state_snapshot={"status": status},
+                origin_node_id="test_node",
+            )
+            queue_ids[status] = self.buffer.enqueue_delta(delta)
+            self.buffer.set_baseline(status, 1, {"status": status})
+
+        self.buffer.mark_synced(queue_ids["synced"])
+        self.buffer.mark_in_flight(queue_ids["in_flight"])
+        self.buffer.mark_failed(queue_ids["failed"], "retry later")
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE offline_queue SET max_retry_count = 1 WHERE queue_id = ?",
+                (queue_ids["dead_letter"],),
+            )
+        self.buffer.mark_failed(queue_ids["dead_letter"], "dead letter")
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE offline_queue SET created_at = '2000-01-01T00:00:00+00:00'"
+            )
+            conn.execute(
+                "UPDATE entity_baseline SET updated_at = '2000-01-01T00:00:00+00:00'"
+            )
+
+        dry_run = self.buffer.cleanup_retention(
+            "2001-01-01T00:00:00+00:00",
+            dry_run=True,
+        )
+        self.assertEqual(dry_run["synced_queue_records"], 1)
+        self.assertEqual(dry_run["stale_baselines"], 1)
+        self.assertEqual(dry_run["protected_unsynced_records"], 4)
+        self.assertEqual(self.buffer.get_queue_stats()["SYNCED"], 1)
+
+        executed = self.buffer.cleanup_retention(
+            "2001-01-01T00:00:00+00:00",
+            dry_run=False,
+        )
+        self.assertEqual(executed["synced_queue_records"], 1)
+        self.assertEqual(executed["stale_baselines"], 1)
+        stats = self.buffer.get_queue_stats()
+        self.assertEqual(stats["SYNCED"], 0)
+        self.assertEqual(stats["PENDING"], 1)
+        self.assertEqual(stats["IN_FLIGHT"], 1)
+        self.assertEqual(stats["FAILED"], 1)
+        self.assertEqual(stats["DEAD_LETTER"], 1)
+        self.assertIsNone(self.buffer.get_baseline("synced"))
+        for status in ("pending", "in_flight", "failed", "dead_letter"):
+            self.assertIsNotNone(self.buffer.get_baseline(status))
+
+    def test_retention_rejects_timezone_free_cutoff(self):
+        with self.assertRaisesRegex(ValueError, "timezone"):
+            self.buffer.cleanup_retention("2020-01-01T00:00:00")
+
+    def test_evicted_baseline_requires_refresh_before_edge_edits(self):
+        device = EdgeDevice(node_id="retention-node", db_path=self.db_path)
+        device.load_initial_baseline(
+            "retained-entity",
+            4,
+            {"status": "STABLE"},
+        )
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                UPDATE entity_baseline
+                SET updated_at = '2000-01-01T00:00:00+00:00'
+                WHERE entity_id = 'retained-entity'
+                """
+            )
+        device.buffer.cleanup_retention(
+            "2001-01-01T00:00:00+00:00",
+            dry_run=False,
+        )
+
+        with self.assertRaisesRegex(ValueError, "refresh it before editing"):
+            device.apply_action(
+                "retained-entity",
+                lambda state: state.update(status="WARNING"),
+            )
+
+        device.load_initial_baseline(
+            "retained-entity",
+            5,
+            {"status": "STABLE"},
+        )
+        delta = device.apply_action(
+            "retained-entity",
+            lambda state: state.update(status="WARNING"),
+        )
+        self.assertEqual(delta.baseline_version, 5)
 
     def test_failed_item_moves_to_dead_letter_after_retry_limit(self):
         delta = PatchDelta(

@@ -15,7 +15,7 @@
 
 ## Cached baseline eviction
 
-A baseline is eligible only when its `updated_at` is older than the cutoff and its entity has no queue item in `PENDING`, `IN_FLIGHT`, `FAILED`, or `DEAD_LETTER`. This avoids removing the base state needed to understand or rebase unsynchronized work. The baseline can be fetched again when the device is online; while offline, a cache miss behaves like an entity with no loaded baseline and must be handled by the caller before editing.
+A baseline is eligible only when its `updated_at` is older than the cutoff and its entity has no queue item in `PENDING`, `IN_FLIGHT`, `FAILED`, or `DEAD_LETTER`. This avoids removing the base state needed to understand or rebase unsynchronized work. An eviction marker is persisted so an edge device rejects further local edits for that entity until an authoritative baseline is loaded again; a never-before-seen entity retains its existing initialization behavior.
 
 ## Server-side retention
 
