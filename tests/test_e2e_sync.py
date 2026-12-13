@@ -1,11 +1,15 @@
 """End-to-end integration tests for Agentic Edge State Synchronizer."""
+import base64
+import json
 import os
 import sqlite3
 import unittest
+from unittest.mock import patch
 from starlette.testclient import TestClient
 from server.app import app, db
 from edge.simulator import EdgeDevice
-from core.models import SyncResponse
+from core.models import PatchDelta, SyncResponse
+from core.signatures import sign_delta
 from transport.client import NetworkDroppedException
 
 
@@ -36,6 +40,7 @@ class TestE2ESync(unittest.TestCase):
             "test_edge_recovery.db",
             "test_edge_node_a.db",
             "test_edge_node_b.db",
+            "test_edge_signed.db",
         ]:
             if os.path.exists(f):
                 try:
@@ -236,6 +241,101 @@ class TestE2ESync(unittest.TestCase):
         )
         self.assertEqual(duplicate.status_code, 200, duplicate.text)
         self.assertEqual(db.get_entity(entity_id)["version"], 3)
+
+    def test_signed_sync_rejects_missing_unknown_and_tampered_deltas(self):
+        key = b"node-signing-key-with-at-least-32-bytes"
+        registry = {
+            "tablet_signed": {
+                "active": "key-1",
+                "keys": {
+                    "key-1": base64.b64encode(key).decode("ascii"),
+                },
+            }
+        }
+        env = {
+            "ENVIRONMENT": "development",
+            "SYNC_REQUIRE_SIGNED_DELTAS": "true",
+            "SYNC_NODE_KEYS": json.dumps(registry),
+        }
+        with patch.dict(os.environ, env):
+            entity_id = "test_signed_sync"
+            initial_state = {"status": "STABLE"}
+            db.initialize_entity(entity_id, initial_state, initial_version=1)
+
+            device = EdgeDevice(
+                node_id="tablet_signed",
+                db_path="test_edge_signed.db",
+            )
+            device.buffer.clear_all()
+            device.load_initial_baseline(entity_id, 1, initial_state)
+            delta = device.apply_action(
+                entity_id=entity_id,
+                mutator=lambda state: state.update(status="WARNING"),
+            )
+            self.assertIsNotNone(delta.signature)
+            payload = {
+                "sync_id": delta.delta_id,
+                "node_id": device.node_id,
+                "entity_id": entity_id,
+                "baseline_version": delta.baseline_version,
+                "delta": delta.model_dump(mode="json"),
+            }
+
+            accepted = self.client.post("/api/sync", json=payload)
+            self.assertEqual(accepted.status_code, 200, accepted.text)
+
+            tampered_delta = delta.model_copy(
+                update={"state_snapshot": {"status": "CRITICAL"}}
+            )
+            tampered = dict(payload)
+            tampered["delta"] = tampered_delta.model_dump(mode="json")
+            rejected_tampering = self.client.post("/api/sync", json=tampered)
+            self.assertEqual(rejected_tampering.status_code, 403)
+            self.assertEqual(db.get_entity(entity_id)["version"], 2)
+
+            unsigned_entity = "test_unsigned_sync"
+            db.initialize_entity(unsigned_entity, initial_state, initial_version=1)
+            unsigned_delta = PatchDelta(
+                entity_id=unsigned_entity,
+                baseline_version=1,
+                state_snapshot={"status": "WARNING"},
+                origin_node_id="tablet_signed",
+            )
+            unsigned = self.client.post(
+                "/api/sync",
+                json={
+                    "sync_id": unsigned_delta.delta_id,
+                    "node_id": "tablet_signed",
+                    "entity_id": unsigned_entity,
+                    "baseline_version": 1,
+                    "delta": unsigned_delta.model_dump(mode="json"),
+                },
+            )
+            self.assertEqual(unsigned.status_code, 401)
+            self.assertEqual(db.get_entity(unsigned_entity)["version"], 1)
+
+            unknown_node_delta = sign_delta(
+                PatchDelta(
+                    entity_id="test_unknown_node",
+                    baseline_version=1,
+                    state_snapshot={"status": "WARNING"},
+                    origin_node_id="unregistered-node",
+                ),
+                key,
+                "unregistered-node",
+                "key-1",
+            )
+            unknown_node = self.client.post(
+                "/api/sync",
+                json={
+                    "sync_id": unknown_node_delta.delta_id,
+                    "node_id": "unregistered-node",
+                    "entity_id": "test_unknown_node",
+                    "baseline_version": 1,
+                    "delta": unknown_node_delta.model_dump(mode="json"),
+                },
+            )
+            self.assertEqual(unknown_node.status_code, 403)
 
     def test_duplicate_sync_request_is_idempotent(self):
         entity_id = "test_idempotent"

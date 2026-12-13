@@ -16,7 +16,11 @@ from core.models import SyncPayload, SyncResponse
 from server.database import GlobalDatabase
 from server.conflict_detector import ConflictDetector
 from server.agent_reconciler import resolve_conflict_with_agent
-from server.auth import is_production, require_mutation_auth
+from server.auth import (
+    is_production,
+    require_mutation_auth,
+    verify_sync_payload_signature,
+)
 import logging
 import time
 from starlette.requests import Request
@@ -134,6 +138,7 @@ async def reset_database():
     dependencies=[Depends(require_mutation_auth)],
 )
 async def sync_data(payload: SyncPayload):
+    verify_sync_payload_signature(payload)
     canonical_payload = json.dumps(
         payload.model_dump(
             mode="json",
