@@ -27,6 +27,11 @@ class TestGlobalDatabase(unittest.TestCase):
             resolution_type="DIRECT",
         )
 
+    def test_rate_limit_counts_requests_within_window(self):
+        self.assertTrue(self.db.consume_rate_limit("node:one", limit=2, window_seconds=60))
+        self.assertTrue(self.db.consume_rate_limit("node:one", limit=2, window_seconds=60))
+        self.assertFalse(self.db.consume_rate_limit("node:one", limit=2, window_seconds=60))
+
         with self.assertRaises(ValueError):
             self.db.commit_state(
                 "incident",

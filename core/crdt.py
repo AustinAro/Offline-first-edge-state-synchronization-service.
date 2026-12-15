@@ -259,3 +259,80 @@ def canonical_crdt_json(
         separators=(",", ":"),
         allow_nan=False,
     )
+
+
+def compact_replicated_list(
+    state: ReplicatedListState,
+    stable_context: Dict[str, int],
+) -> ReplicatedListState:
+    """
+    Prune causally stable leaf tombstones without changing rendered order.
+
+    A deleted element is only removed once all active replicas have observed its
+    dot (via stable_context) AND it has no remaining elements anchored after it,
+    preserving RGA depth-first ordering.
+    """
+    deleted_keys = {_dot_key(dot) for dot in state.deleted}
+    element_keys = {_dot_key(element.dot) for element in state.elements}
+
+    def is_stable(key: DotKey) -> bool:
+        replica_id, counter = key
+        return stable_context.get(replica_id, 0) >= counter
+
+    remaining_elements = list(state.elements)
+    changed = True
+    while changed:
+        changed = False
+        referenced_anchors = {
+            _dot_key(element.after)
+            for element in remaining_elements
+            if element.after is not None
+        }
+        next_elements = []
+        for element in remaining_elements:
+            key = _dot_key(element.dot)
+            if (
+                key in deleted_keys
+                and key not in referenced_anchors
+                and is_stable(key)
+            ):
+                changed = True
+                continue
+            next_elements.append(element)
+        remaining_elements = next_elements
+
+    remaining_element_keys = {_dot_key(element.dot) for element in remaining_elements}
+    remaining_deleted = [
+        dot
+        for dot in state.deleted
+        if _dot_key(dot) in remaining_element_keys
+        or (
+            _dot_key(dot) in element_keys
+            and _dot_key(dot) in remaining_element_keys
+        )
+        or not is_stable(_dot_key(dot))
+    ]
+    return ReplicatedListState(
+        elements=tuple(sorted(remaining_elements, key=lambda item: _dot_key(item.dot))),
+        deleted=tuple(sorted(remaining_deleted, key=_dot_key)),
+    )
+
+
+def compact_register(
+    state: MultiValueRegisterState,
+    retired_replicas: set[str],
+) -> MultiValueRegisterState:
+    """Drop causal context entries for retired replicas not referenced by live values."""
+    live_replicas = {entry.dot.replica_id for entry in state.values}
+    prunable = retired_replicas - live_replicas
+    if not prunable:
+        return state
+    filtered_context = tuple(
+        (replica_id, counter)
+        for replica_id, counter in sorted(state.context)
+        if replica_id not in prunable
+    )
+    return MultiValueRegisterState(
+        context=filtered_context,
+        values=state.values,
+    )

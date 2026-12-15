@@ -1,0 +1,2 @@
+# Development and full test environment
+-r requirements-docs.txt

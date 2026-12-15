@@ -5,6 +5,8 @@ import unittest
 from core.crdt import (
     assign_register_value,
     canonical_crdt_json,
+    compact_register,
+    compact_replicated_list,
     delete_replicated_list_element,
     insert_replicated_list_element,
     merge_registers,
@@ -232,6 +234,57 @@ class TestMultiValueRegister(unittest.TestCase):
             canonical_crdt_json(merged),
             canonical_crdt_json(reversed_state),
         )
+
+
+class TestCrdtCompactionAndRetention(unittest.TestCase):
+    def test_compact_replicated_list_prunes_only_stable_leaf_tombstones(self):
+        root = CrdtDot(replica_id="alpha", counter=1)
+        child = CrdtDot(replica_id="beta", counter=1)
+        leaf = CrdtDot(replica_id="alpha", counter=2)
+        state = insert_replicated_list_element(ReplicatedListState(), root, "root")
+        state = insert_replicated_list_element(state, child, "child", after=root)
+        state = insert_replicated_list_element(state, leaf, "leaf", after=child)
+        state = delete_replicated_list_element(state, root)
+        state = delete_replicated_list_element(state, leaf)
+
+        # Unstable: alpha:2 has not been observed by all active replicas yet
+        not_ready = compact_replicated_list(state, {"alpha": 1, "beta": 0})
+        self.assertEqual(len(not_ready.elements), 3)
+        self.assertEqual(len(not_ready.deleted), 2)
+
+        # Stable: leaf (alpha:2) can be pruned, root (alpha:1) stays because child anchors on it
+        compacted = compact_replicated_list(state, {"alpha": 2, "beta": 1})
+        self.assertEqual(replicated_list_values(compacted), ["child"])
+        self.assertEqual(len(compacted.elements), 2)
+        self.assertEqual(compacted.deleted, (root,))
+
+    def test_compact_register_drops_retired_replicas_from_context(self):
+        state = MultiValueRegisterState(
+            context=(("active-node", 2), ("retired-node", 5)),
+            values=(),
+        )
+        state = assign_register_value(
+            state,
+            CrdtDot(replica_id="active-node", counter=3),
+            "current",
+        )
+        compacted = compact_register(state, {"retired-node"})
+        self.assertEqual(dict(compacted.context), {"active-node": 3})
+        self.assertEqual([e.value for e in compacted.values], ["current"])
+
+    def test_ninety_day_replica_retention_cutoff(self):
+        from datetime import datetime, timedelta, timezone
+        from core.retention import CRDT_REPLICA_RETENTION_DAYS, is_replica_expired
+
+        now = datetime.now(timezone.utc)
+        old_ts = (now - timedelta(days=91)).isoformat()
+        recent_ts = (now - timedelta(days=89)).isoformat()
+
+        self.assertEqual(CRDT_REPLICA_RETENTION_DAYS, 90)
+        self.assertTrue(is_replica_expired(old_ts, now=now))
+        self.assertFalse(is_replica_expired(recent_ts, now=now))
+        with self.assertRaisesRegex(ValueError, "between 1 and 90"):
+            is_replica_expired(old_ts, retention_days=91, now=now)
 
 
 if __name__ == "__main__":

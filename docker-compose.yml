@@ -1,19 +1,193 @@
 services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: edge_sync
+      POSTGRES_USER: edge_sync
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - pg_data:/var/lib/postgresql
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U edge_sync -d edge_sync"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+
   server:
     build: .
-    ports:
-      - "8000:8000"
+    command: ["uvicorn", "server.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "${API_WORKERS:-2}", "--proxy-headers", "--forwarded-allow-ips", "*"]
+    restart: unless-stopped
     environment:
       ENVIRONMENT: production
-      SYNC_API_TOKEN: ${SYNC_API_TOKEN:?Set SYNC_API_TOKEN before starting}
-      SYNC_ALLOWED_ORIGINS: ${SYNC_ALLOWED_ORIGINS:-http://127.0.0.1:8501,http://localhost:8501}
-    volumes:
-      - sync-data:/data
+      AUTH_MODE: service-token
+      SITE_ID: central
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: edge_sync
+      PGUSER: edge_sync
+      PG_PASSWORD_FILE: /run/secrets/postgres_password
+      SYNC_TOKEN_SIGNING_KEY_FILE: /run/secrets/service_token_signing_key
+      SYNC_NODE_KEYS_FILE: /run/secrets/node_signing_keys
+      SYNC_RECONCILIATION_POLICY_FILE: /app/config/reconciliation-policy.json
+      SYNC_RECONCILIATION_MODE: deterministic
+      SYNC_RATE_LIMIT_PER_MINUTE: ${SYNC_RATE_LIMIT_PER_MINUTE:-120}
+      OTEL_SERVICE_NAME: edge-sync-hub
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    secrets:
+      - postgres_password
+      - service_token_signing_key
+      - node_signing_keys
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - backend
+    expose:
+      - "8000"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/ready')"]
       interval: 15s
       timeout: 5s
       retries: 5
+    deploy:
+      replicas: ${API_REPLICAS:-2}
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+
+  gateway-site-a:
+    build: .
+    command: ["uvicorn", "site_gateway.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: production
+      AUTH_MODE: service-token
+      SITE_ID: site-a
+      CENTRAL_SYNC_API_TOKEN_FILE: /run/secrets/site_a_hub_token
+      SYNC_TOKEN_SIGNING_KEY_FILE: /run/secrets/service_token_signing_key
+      SYNC_CENTRAL_URL: http://server:8000
+      GATEWAY_DB_PATH: /data/site-a.db
+      GATEWAY_BATCH_SIZE: ${GATEWAY_BATCH_SIZE:-10}
+      GATEWAY_MAX_BATCH_WAIT_MS: ${GATEWAY_MAX_BATCH_WAIT_MS:-150}
+    secrets:
+      - site_a_hub_token
+      - service_token_signing_key
+    volumes:
+      - gateway_site_a_data:/data
+    depends_on:
+      server:
+        condition: service_healthy
+    networks:
+      - backend
+      - ingress
+
+  gateway-site-b:
+    build: .
+    command: ["uvicorn", "site_gateway.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: production
+      AUTH_MODE: service-token
+      SITE_ID: site-b
+      CENTRAL_SYNC_API_TOKEN_FILE: /run/secrets/site_b_hub_token
+      SYNC_TOKEN_SIGNING_KEY_FILE: /run/secrets/service_token_signing_key
+      SYNC_CENTRAL_URL: http://server:8000
+      GATEWAY_DB_PATH: /data/site-b.db
+      GATEWAY_BATCH_SIZE: ${GATEWAY_BATCH_SIZE:-10}
+      GATEWAY_MAX_BATCH_WAIT_MS: ${GATEWAY_MAX_BATCH_WAIT_MS:-150}
+    secrets:
+      - site_b_hub_token
+      - service_token_signing_key
+    volumes:
+      - gateway_site_b_data:/data
+    depends_on:
+      server:
+        condition: service_healthy
+    networks:
+      - backend
+      - ingress
+
+  caddy:
+    image: caddy:2.11-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - ingress
+      - backend
+    depends_on:
+      - gateway-site-a
+      - gateway-site-b
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    secrets:
+      - metrics_read_token
+    networks:
+      - backend
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      - server
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.120.0
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./config/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+    networks:
+      - backend
+    expose:
+      - "4317"
+      - "4318"
 
 volumes:
-  sync-data:
+  pg_data:
+  gateway_site_a_data:
+  gateway_site_b_data:
+  caddy_data:
+  caddy_config:
+  prometheus_data:
+
+networks:
+  backend:
+    internal: true
+  ingress:
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password.txt
+  service_token_signing_key:
+    file: ./secrets/service_token_signing_key.txt
+  node_signing_keys:
+    file: ./secrets/node_signing_keys.json
+  site_a_hub_token:
+    file: ./secrets/site_a_hub_token.txt
+  site_b_hub_token:
+    file: ./secrets/site_b_hub_token.txt
+  metrics_read_token:
+    file: ./secrets/metrics_read_token.txt

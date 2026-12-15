@@ -251,6 +251,18 @@ class SyncResponse(BaseModel):
     server_timestamp: str = Field(default_factory=utc_now_iso)
 
 
+class SyncBatchRequest(BaseModel):
+    """Bounded batch submitted by a site gateway to the central hub."""
+
+    payloads: List[SyncPayload] = Field(min_length=1, max_length=100)
+
+
+class SyncBatchResponse(BaseModel):
+    """One idempotent result per payload in request order."""
+
+    responses: List[SyncResponse]
+
+
 class AuditLogEntry(BaseModel):
     """Persistent audit entry of state transitions & conflict merges."""
     log_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
@@ -262,3 +274,33 @@ class AuditLogEntry(BaseModel):
     resolution_type: str
     notes: Optional[str] = None
     created_at: str = Field(default_factory=utc_now_iso)
+
+
+class CrdtAckRequest(BaseModel):
+    """Replica acknowledgment reporting observed causal counters for CRDT compaction."""
+
+    replica_id: str = Field(min_length=1)
+    observed_context: Dict[str, int] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_observed_context(self):
+        for replica, counter in self.observed_context.items():
+            if not replica or counter < 0:
+                raise ValueError("observed_context counters must be non-negative")
+        return self
+
+
+class CrdtCompactRequest(BaseModel):
+    """Explicit compaction request bounded by the 90-day retention policy."""
+
+    retention_days: int = Field(default=90, ge=1, le=90)
+
+
+class CrdtCompactResponse(BaseModel):
+    """Summary of retired replicas and pruned CRDT metadata."""
+
+    entity_id: str
+    retired_replicas: List[str] = Field(default_factory=list)
+    compacted_fields: List[str] = Field(default_factory=list)
+    tombstones_removed: int = 0
+    context_entries_removed: int = 0

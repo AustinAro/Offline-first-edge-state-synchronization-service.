@@ -15,6 +15,7 @@ edge_buffer_*.db
 .env
 .env.*
 !.env.example
+/secrets/
 
 # Editors and generated artifacts
 .vscode/
@@ -26,3 +27,4 @@ batch-report.yaml
 htmlcov/
 .coverage
 coverage.xml
+paper/

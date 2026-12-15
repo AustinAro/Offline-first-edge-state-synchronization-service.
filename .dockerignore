@@ -10,3 +10,7 @@ venv
 *.db
 *.log
 .env
+/secrets
+*.sqlite
+*.sqlite3
+*.db

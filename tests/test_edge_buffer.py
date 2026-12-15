@@ -148,6 +148,16 @@ class TestEdgeBuffer(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
+    def test_sqlite_queue_uses_durable_wal_settings(self):
+        with self.buffer._get_connection() as conn:
+            journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            synchronous = conn.execute("PRAGMA synchronous").fetchone()[0]
+            busy_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+
+        self.assertEqual(journal_mode.lower(), "wal")
+        self.assertEqual(synchronous, 2)
+        self.assertEqual(busy_timeout, 5000)
+
     def test_buffer_enqueue_and_retrieve_pending(self):
         delta = PatchDelta(
             entity_id="incident_1",

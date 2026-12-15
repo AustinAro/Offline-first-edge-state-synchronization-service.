@@ -1,0 +1,40 @@
+{
+  "inventory_paths": [
+    "inventory",
+    "resources",
+    "supplies_inventory"
+  ],
+  "numeric_paths": [
+    "energy_capacity",
+    "medicine_count",
+    "supplies"
+  ],
+  "severity_paths": [
+    "status",
+    "severity",
+    "urgency",
+    "triage.urgency",
+    "triage.status"
+  ],
+  "severity_order": [
+    "ROUTINE",
+    "LOW",
+    "STABLE",
+    "MEDIUM",
+    "HIGH",
+    "WARNING",
+    "URGENT",
+    "CRITICAL",
+    "EMERGENCY"
+  ],
+  "append_paths": [
+    "patient_logs",
+    "event_queues",
+    "medical_logs",
+    "supply_logs",
+    "logs",
+    "events"
+  ],
+  "floor_inventory_at_zero": true,
+  "merge_nested_non_policy_fields": true
+}

@@ -30,7 +30,15 @@ console = Console()
 
 
 class EdgeTerminalApp:
-    def __init__(self, node_id: str = "Camp_A_Medic", entity_id: str = "incident_sector_7", server_url: str = "http://127.0.0.1:8000"):
+    def __init__(
+        self,
+        node_id: str = "Camp_A_Medic",
+        entity_id: str = "incident_sector_7",
+        server_url: str = os.environ.get(
+            "SYNC_SERVER_URL",
+            "http://127.0.0.1:8000",
+        ),
+    ):
         self.node_id = node_id
         self.entity_id = entity_id
         self.server_url = server_url
@@ -38,7 +46,7 @@ class EdgeTerminalApp:
             node_id=self.node_id,
             db_path=f"edge_buffer_{self.node_id}.db",
             server_url=self.server_url,
-            api_token=os.environ.get("SYNC_API_TOKEN")
+            api_token=os.environ.get("SYNC_API_TOKEN") or None
         )
         self._ensure_initial_state()
 
@@ -284,7 +292,11 @@ def main():
     parser = argparse.ArgumentParser(description="Edge Node Terminal Application")
     parser.add_argument("--node-id", default="Camp_A_Medic", help="Unique Edge Node Identifier")
     parser.add_argument("--entity-id", default="incident_sector_7", help="Target synchronized entity ID")
-    parser.add_argument("--server", default="http://127.0.0.1:8000", help="FastAPI Server URL")
+    parser.add_argument(
+        "--server",
+        default=os.environ.get("SYNC_SERVER_URL", "http://127.0.0.1:8000"),
+        help="Central hub or local site-gateway URL",
+    )
     args = parser.parse_args()
 
     app = EdgeTerminalApp(node_id=args.node_id, entity_id=args.entity_id, server_url=args.server)

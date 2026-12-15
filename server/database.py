@@ -138,6 +138,30 @@ class GlobalDatabase:
                         PRIMARY KEY (entity_id, field_path)
                     );
                 """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS crdt_replicas (
+                        entity_id TEXT NOT NULL,
+                        replica_id TEXT NOT NULL,
+                        acked_context_json TEXT NOT NULL,
+                        last_seen_at TEXT NOT NULL,
+                        retired_at TEXT,
+                        PRIMARY KEY (entity_id, replica_id)
+                    );
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS revoked_service_tokens (
+                        token_id TEXT PRIMARY KEY,
+                        expires_at INTEGER NOT NULL,
+                        revoked_at TEXT NOT NULL
+                    );
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS api_rate_limits (
+                        bucket_key TEXT PRIMARY KEY,
+                        window_start INTEGER NOT NULL,
+                        request_count INTEGER NOT NULL
+                    );
+                """)
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_audit_entity_created "
                     "ON audit_logs(entity_id, created_at)"
@@ -572,12 +596,15 @@ class GlobalDatabase:
         notes: Optional[str] = None,
         crdt_updates: Optional[Dict[str, CrdtFieldUpdate]] = None,
         expected_crdt_policy_version: Optional[int] = None,
+        sync_id: Optional[str] = None,
+        sync_response: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Atomically increment version, persist new state, and record an audit log.
         """
         with self._lock:
             with self._get_connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     """
                     SELECT version, audit_head_hash, audit_head_version
@@ -685,6 +712,20 @@ class GlobalDatabase:
                 """, (chain_hash, AUDIT_CHAIN_HASH_VERSION, entity_id))
                 if crdt_updates:
                     self._upsert_crdt_states(conn, entity_id, crdt_updates)
+
+                if sync_id and sync_response:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO sync_results (
+                            sync_id, response_json, created_at
+                        ) VALUES (?, ?, ?)
+                        """,
+                        (
+                            sync_id,
+                            json.dumps(sync_response, allow_nan=False),
+                            now,
+                        ),
+                    )
 
                 conn.commit()
 
@@ -874,4 +915,213 @@ class GlobalDatabase:
                 conn.execute("DELETE FROM sync_fingerprints")
                 conn.execute("DELETE FROM crdt_states")
                 conn.execute("DELETE FROM crdt_policies")
+                conn.execute("DELETE FROM crdt_replicas")
                 conn.commit()
+
+    def record_crdt_replica_ack(
+        self,
+        entity_id: str,
+        replica_id: str,
+        observed_context: Dict[str, int],
+        last_seen_at: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record or update a replica's acknowledged CRDT context, rejecting retired replicas."""
+        from core.retention import CRDT_REPLICA_RETENTION_DAYS, is_replica_expired
+
+        now_iso = last_seen_at or utc_now_iso()
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    """
+                    SELECT acked_context_json, last_seen_at, retired_at
+                    FROM crdt_replicas
+                    WHERE entity_id = ? AND replica_id = ?
+                    """,
+                    (entity_id, replica_id),
+                ).fetchone()
+                if row is not None:
+                    if row["retired_at"] is not None or is_replica_expired(
+                        row["last_seen_at"],
+                        retention_days=CRDT_REPLICA_RETENTION_DAYS,
+                    ):
+                        if row["retired_at"] is None:
+                            conn.execute(
+                                """
+                                UPDATE crdt_replicas
+                                SET retired_at = ?
+                                WHERE entity_id = ? AND replica_id = ?
+                                """,
+                                (now_iso, entity_id, replica_id),
+                            )
+                            conn.commit()
+                        raise ValueError(
+                            f"Replica '{replica_id}' is retired after exceeding the "
+                            f"{CRDT_REPLICA_RETENTION_DAYS}-day offline retention window."
+                        )
+                    existing_ctx = json.loads(row["acked_context_json"])
+                else:
+                    existing_ctx = {}
+
+                merged_ctx = dict(existing_ctx)
+                for key, counter in observed_context.items():
+                    merged_ctx[key] = max(int(merged_ctx.get(key, 0)), int(counter))
+
+                conn.execute(
+                    """
+                    INSERT INTO crdt_replicas (
+                        entity_id, replica_id, acked_context_json, last_seen_at, retired_at
+                    ) VALUES (?, ?, ?, ?, NULL)
+                    ON CONFLICT(entity_id, replica_id) DO UPDATE SET
+                        acked_context_json = excluded.acked_context_json,
+                        last_seen_at = excluded.last_seen_at
+                    """,
+                    (entity_id, replica_id, json.dumps(merged_ctx, sort_keys=True), now_iso),
+                )
+                conn.commit()
+                return {
+                    "entity_id": entity_id,
+                    "replica_id": replica_id,
+                    "acked_context": merged_ctx,
+                    "last_seen_at": now_iso,
+                    "retired_at": None,
+                }
+
+    def list_crdt_replicas(self, entity_id: str) -> List[Dict[str, Any]]:
+        """List all tracked CRDT replicas for an entity."""
+        with self._lock:
+            with self._get_connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT entity_id, replica_id, acked_context_json, last_seen_at, retired_at
+                    FROM crdt_replicas
+                    WHERE entity_id = ?
+                    ORDER BY replica_id
+                    """,
+                    (entity_id,),
+                ).fetchall()
+                return [
+                    {
+                        "entity_id": row["entity_id"],
+                        "replica_id": row["replica_id"],
+                        "acked_context": json.loads(row["acked_context_json"]),
+                        "last_seen_at": row["last_seen_at"],
+                        "retired_at": row["retired_at"],
+                    }
+                    for row in rows
+                ]
+
+    def compact_crdt_entity(
+        self,
+        entity_id: str,
+        retention_days: int = 90,
+        now=None,
+    ) -> Dict[str, Any]:
+        """Retire expired replicas and prune causally stable CRDT metadata."""
+        from server.crdt_sync import compute_compaction_plan
+
+        now_iso = now.isoformat() if now is not None else utc_now_iso()
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                config = self._load_crdt_configuration(conn, entity_id)
+                replica_rows = conn.execute(
+                    """
+                    SELECT replica_id, acked_context_json, last_seen_at, retired_at
+                    FROM crdt_replicas
+                    WHERE entity_id = ?
+                    ORDER BY replica_id
+                    """,
+                    (entity_id,),
+                ).fetchall()
+                replicas = [
+                    {
+                        "replica_id": row["replica_id"],
+                        "acked_context": json.loads(row["acked_context_json"]),
+                        "last_seen_at": row["last_seen_at"],
+                        "retired_at": row["retired_at"],
+                    }
+                    for row in replica_rows
+                ]
+                plan = compute_compaction_plan(
+                    states=config["states"],
+                    replicas=replicas,
+                    retention_days=retention_days,
+                    now=now,
+                )
+                for replica_id in plan["newly_retired"]:
+                    conn.execute(
+                        """
+                        UPDATE crdt_replicas
+                        SET retired_at = ?
+                        WHERE entity_id = ? AND replica_id = ?
+                        """,
+                        (now_iso, entity_id, replica_id),
+                    )
+                if plan["compacted_states"]:
+                    self._upsert_crdt_states(conn, entity_id, plan["compacted_states"])
+                conn.commit()
+                return {
+                    "entity_id": entity_id,
+                    "retired_replicas": plan["retired_replicas"],
+                    "compacted_fields": sorted(plan["compacted_states"].keys()),
+                    "tombstones_removed": plan["tombstones_removed"],
+                    "context_entries_removed": plan["context_entries_removed"],
+                }
+
+    def is_token_revoked(self, token_id: str) -> bool:
+        with self._lock:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM revoked_service_tokens WHERE token_id = ?",
+                    (token_id,),
+                ).fetchone()
+                return row is not None
+
+    def revoke_service_token(self, token_id: str, expires_at: int) -> None:
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO revoked_service_tokens (
+                        token_id, expires_at, revoked_at
+                    ) VALUES (?, ?, ?)
+                    """,
+                    (token_id, expires_at, utc_now_iso()),
+                )
+                conn.commit()
+
+    def consume_rate_limit(
+        self,
+        bucket_key: str,
+        limit: int,
+        window_seconds: int,
+    ) -> bool:
+        import time
+        if limit < 1 or window_seconds < 1:
+            raise ValueError("Rate-limit values must be positive.")
+        now = int(time.time())
+        window_start = now - (now % window_seconds)
+        with self._lock:
+            with self._get_connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT INTO api_rate_limits(bucket_key, window_start, request_count)
+                    VALUES (?, ?, 1)
+                    ON CONFLICT(bucket_key) DO UPDATE SET
+                        request_count = CASE
+                            WHEN api_rate_limits.window_start = excluded.window_start
+                            THEN api_rate_limits.request_count + 1
+                            ELSE 1
+                        END,
+                        window_start = excluded.window_start
+                    """,
+                    (bucket_key, window_start),
+                )
+                count = conn.execute(
+                    "SELECT request_count FROM api_rate_limits WHERE bucket_key = ?",
+                    (bucket_key,),
+                ).fetchone()["request_count"]
+                conn.commit()
+        return count <= limit

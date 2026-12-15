@@ -6,9 +6,10 @@ handling offline buffering and differential diffing.
 """
 
 from copy import deepcopy
+import os
 from typing import Any, Callable, Dict, Optional
 from core.diff_engine import DiffEngine
-from core.models import CrdtFieldUpdate, PatchDelta, utc_now_iso
+from core.models import CrdtFieldUpdate, PatchDelta, SyncPayload, utc_now_iso
 from core.signatures import load_node_key_registry
 from edge.buffer import EdgeBuffer
 from transport.client import TransportClient
@@ -25,7 +26,8 @@ class EdgeDevice:
         node_id: str,
         db_path: Optional[str] = None,
         server_url: str = "http://127.0.0.1:8000",
-        api_token: Optional[str] = None
+        api_token: Optional[str] = None,
+        replicate_before_ack: Optional[bool] = None,
     ):
         self.node_id = node_id
         db_file = db_path or f"edge_buffer_{node_id}.db"
@@ -36,6 +38,12 @@ class EdgeDevice:
             signature_key_id=node_keys.active_key_id if node_keys else None,
         )
         self.transport = TransportClient(base_url=server_url, api_token=api_token)
+        self.replicate_before_ack = (
+            os.environ.get("EDGE_REQUIRE_GATEWAY_REPLICA", "").strip().lower()
+            in {"1", "true", "yes"}
+            if replicate_before_ack is None
+            else replicate_before_ack
+        )
         self.worker = SyncWorker(
             node_id=self.node_id,
             buffer=self.buffer,
@@ -111,6 +119,21 @@ class EdgeDevice:
         # Enqueue into local SQLite offline queue
         delta = self.buffer.prepare_delta(delta)
         self.buffer.enqueue_delta(delta)
+        if self.replicate_before_ack:
+            payload = SyncPayload(
+                sync_id=delta.delta_id,
+                node_id=self.node_id,
+                entity_id=entity_id,
+                baseline_version=baseline_version,
+                delta=delta,
+            )
+            try:
+                self.transport.replicate_to_gateway(payload)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Delta '{delta.delta_id}' is saved locally but has no confirmed "
+                    "site-gateway replica; do not repeat the business action."
+                ) from exc
         return delta
 
     # --- Convenience Disaster Relief Actions ---

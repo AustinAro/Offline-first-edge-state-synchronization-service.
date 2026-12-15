@@ -26,7 +26,8 @@ def load_node_key_registry(raw: Optional[str] = None) -> Dict[str, NodeSigningKe
     """Parse node signing keys from protected JSON environment configuration."""
     if raw is None:
         import os
-        raw = os.environ.get("SYNC_NODE_KEYS", "")
+        from core.secrets import get_secret
+        raw = get_secret("SYNC_NODE_KEYS")
     if not raw.strip():
         return {}
 

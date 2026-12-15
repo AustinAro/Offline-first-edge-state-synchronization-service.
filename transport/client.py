@@ -10,6 +10,7 @@ import httpx
 import os
 from typing import Any, Dict, Optional
 from core.models import SyncPayload, SyncResponse
+from core.secrets import get_secret
 
 
 class NetworkDroppedException(Exception):
@@ -47,7 +48,11 @@ class TransportClient:
         self.simulated_latency_sec = simulated_latency_sec
         self.simulated_jitter_sec = simulated_jitter_sec
         self.drop_probability = drop_probability
-        self.api_token = api_token if api_token is not None else os.environ.get("SYNC_API_TOKEN")
+        self.api_token = (
+            api_token
+            if api_token is not None
+            else get_secret("SYNC_API_TOKEN")
+        )
         self._random = random.Random(random_seed)
 
     def set_online(self, online: bool) -> None:
@@ -112,6 +117,30 @@ class TransportClient:
             raise NetworkDroppedException(f"Network transport failure during sync: {exc}") from exc
         except httpx.HTTPStatusError as exc:
             raise RuntimeError(f"Server returned HTTP error {exc.response.status_code}: {exc.response.text}") from exc
+
+    def replicate_to_gateway(self, payload: SyncPayload) -> None:
+        """Require a durable site-gateway receipt before acknowledging a local action."""
+        self._simulate_network_conditions()
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                response = client.post(
+                    f"{self.base_url}/api/replicate",
+                    json=payload.model_dump(mode="json"),
+                    headers=self._auth_headers(),
+                )
+                response.raise_for_status()
+                receipt = response.json()
+                if receipt.get("sync_id") != payload.sync_id or receipt.get("durable") is not True:
+                    raise ValueError("Site gateway returned an invalid durability receipt")
+        except httpx.RequestError as exc:
+            raise NetworkDroppedException(
+                f"Site gateway replication failed: {exc}"
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            raise RuntimeError(
+                f"Site gateway returned HTTP error {exc.response.status_code}: "
+                f"{exc.response.text}"
+            ) from exc
 
     def fetch_state(self, entity_id: str) -> Optional[Dict[str, Any]]:
         """Fetch authoritative state from server."""

@@ -1,15 +1,19 @@
 """Validation and materialization helpers for configured CRDT fields."""
 
 from copy import deepcopy
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core.crdt import (
     assign_register_value,
+    compact_register,
+    compact_replicated_list,
     insert_replicated_list_element,
     merge_registers,
     merge_replicated_lists,
     replicated_list_values,
 )
+from core.retention import CRDT_REPLICA_RETENTION_DAYS, is_replica_expired
 from core.models import (
     CrdtDot,
     CrdtFieldUpdate,
@@ -255,3 +259,98 @@ def merge_configured_crdt_fields(
         set_json_path(merged_state, field_path, materialized)
 
     return merged_state, persisted_updates
+
+
+def extract_observed_context(
+    crdt_updates: Dict[str, CrdtFieldUpdate],
+) -> Dict[str, int]:
+    """Derive maximum observed per-replica counters from incoming CRDT updates."""
+    observed: Dict[str, int] = {}
+    for update in crdt_updates.values():
+        if isinstance(update.state, ReplicatedListState):
+            for element in update.state.elements:
+                observed[element.dot.replica_id] = max(
+                    observed.get(element.dot.replica_id, 0),
+                    element.dot.counter,
+                )
+            for dot in update.state.deleted:
+                observed[dot.replica_id] = max(
+                    observed.get(dot.replica_id, 0),
+                    dot.counter,
+                )
+        elif isinstance(update.state, MultiValueRegisterState):
+            for replica_id, counter in update.state.context:
+                observed[replica_id] = max(observed.get(replica_id, 0), counter)
+    return observed
+
+
+def compute_compaction_plan(
+    states: Dict[str, CrdtFieldUpdate],
+    replicas: List[Dict[str, Any]],
+    retention_days: int = CRDT_REPLICA_RETENTION_DAYS,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Compute 90-day replica retirements and safe CRDT state compaction."""
+    retired_replicas: Set[str] = set()
+    newly_retired: List[str] = []
+    active_contexts: List[Dict[str, int]] = []
+
+    for replica in replicas:
+        replica_id = replica["replica_id"]
+        if replica.get("retired_at"):
+            retired_replicas.add(replica_id)
+            continue
+        if is_replica_expired(
+            replica["last_seen_at"],
+            retention_days=retention_days,
+            now=now,
+        ):
+            retired_replicas.add(replica_id)
+            newly_retired.append(replica_id)
+        else:
+            active_contexts.append(dict(replica.get("acked_context") or {}))
+
+    if active_contexts:
+        all_keys: Set[str] = set()
+        for ctx in active_contexts:
+            all_keys.update(ctx.keys())
+        stable_context = {
+            key: min(ctx.get(key, 0) for ctx in active_contexts)
+            for key in all_keys
+        }
+    else:
+        stable_context = extract_observed_context(states)
+
+    compacted_states: Dict[str, CrdtFieldUpdate] = {}
+    tombstones_removed = 0
+    context_entries_removed = 0
+
+    for field_path, update in states.items():
+        if isinstance(update.state, ReplicatedListState):
+            compacted_list = compact_replicated_list(update.state, stable_context)
+            removed = len(update.state.deleted) - len(compacted_list.deleted)
+            if compacted_list != update.state:
+                compacted_states[field_path] = CrdtFieldUpdate(
+                    policy_version=update.policy_version,
+                    kind=update.kind,
+                    state=compacted_list,
+                )
+                tombstones_removed += max(0, removed)
+        elif isinstance(update.state, MultiValueRegisterState):
+            compacted_reg = compact_register(update.state, retired_replicas)
+            removed = len(update.state.context) - len(compacted_reg.context)
+            if compacted_reg != update.state:
+                compacted_states[field_path] = CrdtFieldUpdate(
+                    policy_version=update.policy_version,
+                    kind=update.kind,
+                    state=compacted_reg,
+                )
+                context_entries_removed += max(0, removed)
+
+    return {
+        "newly_retired": sorted(newly_retired),
+        "retired_replicas": sorted(retired_replicas),
+        "compacted_states": compacted_states,
+        "tombstones_removed": tombstones_removed,
+        "context_entries_removed": context_entries_removed,
+    }

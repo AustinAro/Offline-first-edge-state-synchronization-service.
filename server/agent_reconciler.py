@@ -1,9 +1,6 @@
 """
 Antigravity Agentic Semantic Reconciliation Engine.
-Implements the exact agy Agent System Prompt and Intent-Driven Priority Heuristics:
-- RULE 1: Inventory Arithmetic (combined mathematical deductions from baseline, floor at 0)
-- RULE 2: Status Priority ("CRITICAL" > "WARNING" > "STABLE")
-- RULE 3: Log Preservation (append edge items to server array, deduplicated)
+Conflict behavior is driven by a validated deployment policy.
 """
 
 import json
@@ -11,40 +8,102 @@ import logging
 import os
 import re
 import math
+from dataclasses import dataclass
 from copy import deepcopy
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from core.models import ReconciliationResult
 
 logger = logging.getLogger("AntigravityAgent")
 
 # Exact agy Agent Master System Prompt
-AGY_SYSTEM_PROMPT = """You are the Agentic Semantic Reconciliation Engine for an Offline-First Edge Network.
-Your objective is to resolve data conflicts between a Central Server and an Edge Node that recently reconnected. 
+AGY_SYSTEM_PROMPT = """You reconcile concurrent JSON state updates for an offline-first system.
+Follow only the reconciliation policy supplied in the task. Do not invent field meanings,
+severity orderings, arithmetic semantics, or merge rules. Preserve fields not covered by
+the policy and explain each policy rule applied. Return only JSON with status, resolved_state,
+and audit_log fields."""
 
-You will be provided with:
-1. BASELINE_STATE: The last synchronized state before the Edge Node went offline.
-2. CURRENT_SERVER_STATE: The current state on the server (which may have been updated by other nodes).
-3. EDGE_PATCH: The new changes submitted by the reconnecting Edge Node.
 
-Perform a semantic merge using the following Intent-Driven Priority Heuristics:
+@dataclass(frozen=True)
+class ReconciliationPolicy:
+    inventory_paths: tuple[str, ...] = ()
+    numeric_paths: tuple[str, ...] = ()
+    severity_paths: tuple[str, ...] = ()
+    severity_order: tuple[str, ...] = ()
+    append_paths: tuple[str, ...] = ()
+    floor_inventory_at_zero: bool = False
+    merge_nested_non_policy_fields: bool = False
 
-RULE 1 (Inventory Arithmetic): 
-Never blindly overwrite numerical inventory values (e.g., "supplies", "energy_capacity", "medicine_count"). Calculate the absolute difference from the BASELINE_STATE for both the SERVER and EDGE, and apply the combined mathematical deduction to the BASELINE. Do not allow inventory to drop below zero.
+    @classmethod
+    def load(cls, path: Optional[str] = None) -> "ReconciliationPolicy":
+        policy_path = path or os.environ.get(
+            "SYNC_RECONCILIATION_POLICY_FILE",
+            str(Path(__file__).resolve().parents[1] / "config" / "reconciliation-policy.json"),
+        )
+        if not policy_path:
+            if os.environ.get("ENVIRONMENT", "development").lower() == "production":
+                raise ValueError("SYNC_RECONCILIATION_POLICY_FILE is required in production.")
+            return cls()
+        try:
+            with open(policy_path, "r", encoding="utf-8") as policy_file:
+                data = json.load(policy_file)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError("Reconciliation policy file is not readable valid JSON.") from exc
+        if not isinstance(data, dict):
+            raise ValueError("Reconciliation policy must be a JSON object.")
+        expected = {
+            "inventory_paths",
+            "numeric_paths",
+            "severity_paths",
+            "severity_order",
+            "append_paths",
+            "floor_inventory_at_zero",
+            "merge_nested_non_policy_fields",
+        }
+        if set(data) - expected:
+            raise ValueError("Reconciliation policy contains unsupported properties.")
+        defaults = cls()
+        path_values = {}
+        for field_name in (
+            "inventory_paths",
+            "numeric_paths",
+            "severity_paths",
+            "severity_order",
+            "append_paths",
+        ):
+            value = data.get(field_name, getattr(defaults, field_name))
+            if (
+                not isinstance(value, list)
+                or any(not isinstance(item, str) or not item.strip() for item in value)
+                or len(value) != len(set(value))
+            ):
+                raise ValueError(f"{field_name} must be a unique list of non-empty strings.")
+            path_values[field_name] = tuple(value)
+        severity_order = path_values["severity_order"]
+        if not severity_order:
+            raise ValueError("severity_order must contain at least one value.")
+        for bool_field in ("floor_inventory_at_zero", "merge_nested_non_policy_fields"):
+            if bool_field in data and not isinstance(data[bool_field], bool):
+                raise ValueError(f"{bool_field} must be boolean.")
+        return cls(
+            **path_values,
+            floor_inventory_at_zero=data.get("floor_inventory_at_zero", False),
+            merge_nested_non_policy_fields=data.get(
+                "merge_nested_non_policy_fields",
+                False,
+            ),
+        )
 
-RULE 2 (Status Priority): 
-Status fields must be resolved by severity, not by timestamp. 
-Severity hierarchy: "CRITICAL" > "WARNING" > "STABLE". A "STABLE" edge patch cannot overwrite a "CRITICAL" server state.
-
-RULE 3 (Log Preservation):
-If both states include newly added arrays/lists (like "patient_logs" or "event_queues"), append the Edge array items to the Server array. Do not overwrite the Server array.
-
-OUTPUT FORMAT:
-You must output ONLY valid JSON in the following schema, with no markdown formatting or conversational text outside the JSON block:
-{
-  "status": "success",
-  "resolved_state": { <The final merged JSON state> },
-  "audit_log": "<A 1-sentence explanation of the heuristic rule you applied to resolve the conflict>"
-}"""
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "inventory_paths": list(self.inventory_paths),
+            "numeric_paths": list(self.numeric_paths),
+            "severity_paths": list(self.severity_paths),
+            "severity_order": list(self.severity_order),
+            "append_paths": list(self.append_paths),
+            "floor_inventory_at_zero": self.floor_inventory_at_zero,
+            "merge_nested_non_policy_fields": self.merge_nested_non_policy_fields,
+        }
 
 
 class LocalAgentConfig:
@@ -67,6 +126,13 @@ class Agent:
         self._init_llm()
 
     def _init_llm(self) -> None:
+        deterministic_only = os.environ.get(
+            "SYNC_DETERMINISTIC_RECONCILIATION",
+            "",
+        ).strip().lower() in {"1", "true", "yes"}
+        if deterministic_only:
+            logger.info("External reconciliation disabled by deployment policy.")
+            return
         api_key = os.environ.get("GEMINI_API_KEY")
         if api_key:
             try:
@@ -119,6 +185,7 @@ def validate_reconciliation_state(
     baseline_state: Dict[str, Any],
     server_state: Dict[str, Any],
     edge_state: Dict[str, Any],
+    policy: Optional[ReconciliationPolicy] = None,
 ) -> Dict[str, Any]:
     """Reject non-JSON, unsafe, or schema-invalid agent reconciliation output."""
     if not isinstance(resolved_state, dict):
@@ -143,25 +210,35 @@ def validate_reconciliation_state(
 
     validate_json_values(resolved_state)
 
-    inventory_keys = {"inventory", "resources", "supplies_inventory"}
-    for key in inventory_keys:
-        inventory = resolved_state.get(key)
-        if not isinstance(inventory, dict):
-            continue
-        for item_name, quantity in inventory.items():
-            if isinstance(quantity, (int, float)):
-                if isinstance(quantity, float) and not math.isfinite(quantity):
-                    raise ValueError(f"Inventory quantity for '{item_name}' is non-finite")
-                if quantity < 0:
-                    raise ValueError(f"Inventory quantity for '{item_name}' cannot be negative")
+    policy = policy or ReconciliationPolicy.load()
 
-    for numeric_key in ("supplies", "medicine_count", "energy_capacity"):
-        value = resolved_state.get(numeric_key)
-        if value is not None and isinstance(value, (int, float)):
-            if isinstance(value, float) and not math.isfinite(value):
-                raise ValueError(f"{numeric_key} is non-finite")
-            if value < 0:
-                raise ValueError(f"{numeric_key} cannot be negative")
+    def path_value(state: Dict[str, Any], path: str):
+        cursor: Any = state
+        for part in path.split("."):
+            if not isinstance(cursor, dict) or part not in cursor:
+                return None
+            cursor = cursor[part]
+        return cursor
+
+    if policy.floor_inventory_at_zero:
+        for path in policy.inventory_paths:
+            inventory = path_value(resolved_state, path)
+            if not isinstance(inventory, dict):
+                continue
+            for item_name, quantity in inventory.items():
+                if isinstance(quantity, (int, float)) and not isinstance(quantity, bool):
+                    if not math.isfinite(quantity):
+                        raise ValueError(f"Inventory quantity for '{item_name}' is non-finite")
+                    if quantity < 0:
+                        raise ValueError(f"Inventory quantity for '{item_name}' cannot be negative")
+
+        for path in policy.numeric_paths:
+            value = path_value(resolved_state, path)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                if not math.isfinite(value):
+                    raise ValueError(f"{path} is non-finite")
+                if value < 0:
+                    raise ValueError(f"{path} cannot be negative")
 
     def require_nested_fields_preserved(
         source: Dict[str, Any],
@@ -209,19 +286,6 @@ class HeuristicAgentEngine:
     Implements exact agy rules locally when running offline or without API keys.
     """
 
-    SEVERITY_HIERARCHY = {
-        "CRITICAL": 5,
-        "EMERGENCY": 5,
-        "URGENT": 4,
-        "WARNING": 3,
-        "HIGH": 3,
-        "MEDIUM": 2,
-        "LOW": 1,
-        "ROUTINE": 1,
-        "STABLE": 1,
-        "UNKNOWN": 0
-    }
-
     @classmethod
     def process_prompt(cls, prompt: str) -> str:
         baseline, server, edge = {}, {}, {}
@@ -251,7 +315,8 @@ class HeuristicAgentEngine:
         baseline: Optional[Dict[str, Any]] = None,
         server_state: Optional[Dict[str, Any]] = None,
         edge_state: Optional[Dict[str, Any]] = None,
-        intent_summary: str = ""
+        intent_summary: str = "",
+        policy: Optional[ReconciliationPolicy] = None,
     ) -> ReconciliationResult:
         if len(args) == 3:
             baseline = args[0]
@@ -266,140 +331,146 @@ class HeuristicAgentEngine:
         baseline = baseline or {}
         server_state = server_state or {}
         edge_state = edge_state or {}
+        policy = policy or ReconciliationPolicy.load()
 
         resolved = deepcopy(server_state)
         audit_sentences = []
         applied_rules = []
+        severity_rank = {
+            value.upper(): rank
+            for rank, value in enumerate(policy.severity_order)
+        }
 
-        # --- RULE 2: Status Priority ("CRITICAL" > "WARNING" > "STABLE") ---
-        # Check top-level status or triage.urgency / triage.status
-        status_keys = ["status", "severity", "urgency"]
-        for s_key in status_keys:
-            if s_key in edge_state or s_key in server_state:
-                s_val = str(server_state.get(s_key, "STABLE")).upper()
-                e_val = str(edge_state.get(s_key, "STABLE")).upper()
-                s_rank = cls.SEVERITY_HIERARCHY.get(s_val, 0)
-                e_rank = cls.SEVERITY_HIERARCHY.get(e_val, 0)
+        def path_value(state: Dict[str, Any], path: str):
+            cursor: Any = state
+            for part in path.split("."):
+                if not isinstance(cursor, dict) or part not in cursor:
+                    return None
+                cursor = cursor[part]
+            return cursor
 
-                if e_rank > s_rank:
-                    resolved[s_key] = edge_state.get(s_key)
-                    applied_rules.append("Emergency Escalation / RULE 2 (Status Priority)")
-                    audit_sentences.append(f"Status escalated from '{s_val}' to '{e_val}' based on priority hierarchy CRITICAL > WARNING > STABLE.")
-                elif s_rank > e_rank:
-                    resolved[s_key] = server_state.get(s_key)
-                    applied_rules.append("Emergency Escalation / RULE 2 (Status Priority)")
-                    audit_sentences.append(f"Retained server higher severity '{s_val}' over edge '{e_val}'.")
+        def set_path(state: Dict[str, Any], path: str, value: Any) -> None:
+            parts = path.split(".")
+            cursor = state
+            for part in parts[:-1]:
+                if part not in cursor or not isinstance(cursor[part], dict):
+                    cursor[part] = {}
+                cursor = cursor[part]
+            cursor[parts[-1]] = deepcopy(value)
 
-        # Check nested triage status/urgency
-        if "triage" in edge_state or "triage" in server_state:
-            s_triage = server_state.get("triage", {})
-            e_triage = edge_state.get("triage", {})
-            resolved_triage = deepcopy(s_triage)
-
-            s_urg = str(s_triage.get("urgency", s_triage.get("status", "STABLE"))).upper()
-            e_urg = str(e_triage.get("urgency", e_triage.get("status", "STABLE"))).upper()
-            s_rank = cls.SEVERITY_HIERARCHY.get(s_urg, 0)
-            e_rank = cls.SEVERITY_HIERARCHY.get(e_urg, 0)
-
-            if e_rank > s_rank:
-                resolved_triage.update(e_triage)
-                applied_rules.append("Emergency Escalation / RULE 2 (Status Priority)")
-                audit_sentences.append(f"Triage urgency escalated to '{e_urg}' (CRITICAL > WARNING > STABLE).")
-            else:
-                # Merge non-conflicting triage fields from edge
-                for k, v in e_triage.items():
-                    if k not in ["urgency", "status"]:
-                        resolved_triage[k] = v
-
-            resolved["triage"] = resolved_triage
-
-        # --- RULE 1: Inventory Arithmetic (Deltas from Baseline, Floor at 0) ---
-        inv_containers = ["inventory", "resources", "supplies_inventory"]
-        for inv_key in inv_containers:
-            b_inv = baseline.get(inv_key)
-            s_inv = server_state.get(inv_key)
-            e_inv = edge_state.get(inv_key)
-
-            if isinstance(b_inv, dict) or isinstance(s_inv, dict) or isinstance(e_inv, dict):
-                b_dict = b_inv if isinstance(b_inv, dict) else {}
-                s_dict = s_inv if isinstance(s_inv, dict) else {}
-                e_dict = e_inv if isinstance(e_inv, dict) else {}
-                merged_inv = deepcopy(s_dict)
-
-                all_items = set(b_dict.keys()).union(s_dict.keys()).union(e_dict.keys())
-                math_logs = []
-
-                for item in sorted(all_items):
-                    b_val = b_dict.get(item, 0)
-                    s_val = s_dict.get(item, b_val)
-                    e_val = e_dict.get(item, b_val)
-
-                    if isinstance(b_val, (int, float)) and isinstance(s_val, (int, float)) and isinstance(e_val, (int, float)):
-                        # Calculate diff from baseline for server and edge
-                        s_diff = s_val - b_val
-                        e_diff = e_val - b_val
-
-                        # Combined mathematical application to baseline:
-                        # Final = Baseline + Server_Diff + Edge_Diff
-                        combined_val = b_val + s_diff + e_diff
-                        final_val = max(0, combined_val)
-
-                        merged_inv[item] = final_val
-                        if s_diff != 0 or e_diff != 0:
-                            math_logs.append(
-                                f"{item}: base {b_val} "
-                                f"(server {s_diff:+g}, edge {e_diff:+g}) -> {final_val}"
-                            )
-                    else:
-                        merged_inv[item] = e_val
-
-                resolved[inv_key] = merged_inv
-                if math_logs:
-                    applied_rules.append("RULE 1 (Inventory Arithmetic)")
-                    audit_sentences.append(f"Applied combined mathematical deduction to inventory: {', '.join(math_logs)}.")
-
-        # Check top-level numeric inventory keys (e.g. energy_capacity, medicine_count, supplies, etc.)
-        for k in set(baseline.keys()).union(server_state.keys()).union(edge_state.keys()):
-            if k in resolved and (isinstance(resolved[k], dict) or isinstance(resolved[k], list)):
+        for path in policy.severity_paths:
+            server_value = path_value(server_state, path)
+            edge_value = path_value(edge_state, path)
+            if server_value is None or edge_value is None:
                 continue
-            b_val = baseline.get(k)
-            s_val = server_state.get(k, b_val)
-            e_val = edge_state.get(k, b_val)
-            if isinstance(b_val, (int, float)) and isinstance(s_val, (int, float)) and isinstance(e_val, (int, float)):
-                s_diff = s_val - b_val
-                e_diff = e_val - b_val
-                final_val = max(0, b_val + s_diff + e_diff)
-                resolved[k] = final_val
-                if s_diff != 0 or e_diff != 0:
-                    applied_rules.append("RULE 1 (Inventory Arithmetic)")
-                    audit_sentences.append(
-                        f"Reconciled {k} from base {b_val} "
-                        f"(server {s_diff:+g}, edge {e_diff:+g}) to {final_val}."
-                    )
+            server_rank = severity_rank.get(str(server_value).upper())
+            edge_rank = severity_rank.get(str(edge_value).upper())
+            if server_rank is None or edge_rank is None or server_rank == edge_rank:
+                continue
+            if edge_rank > server_rank:
+                set_path(resolved, path, edge_value)
+                audit_sentences.append(
+                    f"Policy retained the edge's higher-priority '{edge_value}' value at {path}."
+                )
+            else:
+                set_path(resolved, path, server_value)
+                audit_sentences.append(
+                    f"Policy retained the server's higher-priority '{server_value}' value at {path}."
+                )
+            applied_rules.append("configured severity priority")
 
-        # --- RULE 3: Log Preservation (Append Edge arrays to Server array) ---
-        array_keys = ["patient_logs", "event_queues", "medical_logs", "supply_logs", "logs", "events"]
-        for arr_key in array_keys:
-            if arr_key in edge_state or arr_key in server_state:
-                s_arr = server_state.get(arr_key, [])
-                e_arr = edge_state.get(arr_key, [])
+        for path in policy.inventory_paths:
+            baseline_value = path_value(baseline, path)
+            server_value = path_value(server_state, path)
+            edge_value = path_value(edge_state, path)
+            if not any(isinstance(value, dict) for value in (
+                baseline_value, server_value, edge_value
+            )):
+                continue
+            b_map = baseline_value if isinstance(baseline_value, dict) else {}
+            s_map = server_value if isinstance(server_value, dict) else {}
+            e_map = edge_value if isinstance(edge_value, dict) else {}
+            merged = deepcopy(s_map)
+            for item in set(b_map) | set(s_map) | set(e_map):
+                b_value = b_map.get(item, 0)
+                s_value = s_map.get(item, b_value)
+                e_value = e_map.get(item, b_value)
+                if all(
+                    isinstance(value, (int, float)) and not isinstance(value, bool)
+                    for value in (b_value, s_value, e_value)
+                ):
+                    result = b_value + (s_value - b_value) + (e_value - b_value)
+                    merged[item] = max(0, result) if policy.floor_inventory_at_zero else result
+                elif item in e_map:
+                    merged[item] = deepcopy(e_value)
+            set_path(resolved, path, merged)
+            applied_rules.append("configured numeric-map merge")
 
-                # Preserve server array and append newly added edge items (deduplicated)
-                seen_hashes = {json.dumps(item, sort_keys=True) for item in s_arr}
-                merged_arr = deepcopy(s_arr)
+        for path in policy.numeric_paths:
+            b_value = path_value(baseline, path)
+            s_value = path_value(server_state, path)
+            e_value = path_value(edge_state, path)
+            if not all(
+                isinstance(value, (int, float)) and not isinstance(value, bool)
+                for value in (b_value, s_value, e_value)
+            ):
+                continue
+            result = b_value + (s_value - b_value) + (e_value - b_value)
+            set_path(
+                resolved,
+                path,
+                max(0, result) if policy.floor_inventory_at_zero else result,
+            )
+            applied_rules.append("configured numeric delta merge")
 
-                added_count = 0
-                for item in e_arr:
-                    item_hash = json.dumps(item, sort_keys=True)
-                    if item_hash not in seen_hashes:
-                        seen_hashes.add(item_hash)
-                        merged_arr.append(deepcopy(item))
-                        added_count += 1
+        for path in policy.append_paths:
+            server_value = path_value(server_state, path)
+            edge_value = path_value(edge_state, path)
+            if not isinstance(server_value, list) and not isinstance(edge_value, list):
+                continue
+            server_items = server_value if isinstance(server_value, list) else []
+            edge_items = edge_value if isinstance(edge_value, list) else []
+            seen = {
+                json.dumps(item, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                for item in server_items
+            }
+            merged = deepcopy(server_items)
+            appended = 0
+            for item in edge_items:
+                encoded = json.dumps(
+                    item,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                if encoded not in seen:
+                    seen.add(encoded)
+                    merged.append(deepcopy(item))
+                    appended += 1
+            set_path(resolved, path, merged)
+            if appended:
+                applied_rules.append("configured append-union")
+                audit_sentences.append(
+                    f"Preserved {appended} previously unseen entries at {path}."
+                )
 
-                resolved[arr_key] = merged_arr
-                if added_count > 0:
-                    applied_rules.append("RULE 3 (Log Preservation)")
-                    audit_sentences.append(f"Appended {added_count} new {arr_key} entries from Edge to Server log.")
+        if policy.merge_nested_non_policy_fields:
+            for path in policy.severity_paths:
+                if "." not in path:
+                    continue
+                parent_path = ".".join(path.split(".")[:-1])
+                server_parent = path_value(server_state, parent_path)
+                edge_parent = path_value(edge_state, parent_path)
+                if not isinstance(edge_parent, dict):
+                    continue
+                resolved_parent = path_value(resolved, parent_path)
+                if not isinstance(resolved_parent, dict):
+                    resolved_parent = server_parent if isinstance(server_parent, dict) else {}
+                merged_parent = deepcopy(resolved_parent)
+                for key, value in edge_parent.items():
+                    if f"{parent_path}.{key}" not in policy.severity_paths:
+                        merged_parent[key] = deepcopy(value)
+                set_path(resolved, parent_path, merged_parent)
 
         # Copy any remaining newly introduced edge fields
         for k, v in edge_state.items():
@@ -426,11 +497,11 @@ async def resolve_conflict_with_agent(
     *args,
     baseline_state: Optional[Dict[str, Any]] = None,
     server_state: Optional[Dict[str, Any]] = None,
-    offline_patch: Optional[Dict[str, Any]] = None
+    offline_patch: Optional[Dict[str, Any]] = None,
+    policy: Optional[ReconciliationPolicy] = None,
 ) -> ReconciliationResult:
     """
     Triggered when Central Server detects a state divergence.
-    Executes the exact agy prompt and priority rules.
     """
     if len(args) == 3:
         baseline_state = args[0]
@@ -445,6 +516,18 @@ async def resolve_conflict_with_agent(
     baseline_state = baseline_state or {}
     server_state = server_state or {}
     offline_patch = offline_patch or {}
+    policy = policy or ReconciliationPolicy.load()
+
+    if os.environ.get(
+        "SYNC_RECONCILIATION_MODE",
+        "deterministic",
+    ).lower() == "deterministic":
+        return HeuristicAgentEngine.reconcile(
+            baseline=baseline_state,
+            server_state=server_state,
+            edge_state=offline_patch,
+            policy=policy,
+        )
 
     logger.info("[SERVER] Triggering Google Antigravity Agentic Reconciliation...")
 
@@ -460,6 +543,9 @@ async def resolve_conflict_with_agent(
 
         EDGE_PATCH:
         {json.dumps(offline_patch, indent=2)}
+
+        RECONCILIATION_POLICY:
+        {json.dumps(policy.as_dict(), indent=2)}
         """
 
         try:
@@ -473,13 +559,14 @@ async def resolve_conflict_with_agent(
                 baseline_state,
                 server_state,
                 offline_patch,
+                policy,
             )
 
             return ReconciliationResult(
                 success=True,
                 merged_state=resolved_state,
                 resolution_notes=audit_log,
-                applied_rules=["RULE 1 (Inventory)", "RULE 2 (Status)", "RULE 3 (Logs)"],
+                applied_rules=data.get("applied_rules", []),
                 resolved_by="AntigravityAgent"
             )
         except Exception as exc:
@@ -487,5 +574,6 @@ async def resolve_conflict_with_agent(
             return HeuristicAgentEngine.reconcile(
                 baseline=baseline_state,
                 server_state=server_state,
-                edge_state=offline_patch
+                edge_state=offline_patch,
+                policy=policy,
             )
