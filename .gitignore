@@ -28,3 +28,25 @@ htmlcov/
 .coverage
 coverage.xml
 paper/
+
+# AI / Agent / GSD Tooling
+.agent/
+.agents/
+.claude/
+.cursor/
+.gemini/
+.gsd/
+.github/modernize/
+adapters/
+GSD-STYLE.md
+PROJECT_RULES.md
+model_capabilities.yaml
+CLAUDE.md
+GEMINI.md
+AGENTS.md
+scripts/validate-*.ps1
+scripts/validate-*.sh
+scripts/search_repo.ps1
+scripts/search_repo.sh
+scripts/setup_search.ps1
+scripts/setup_search.sh
